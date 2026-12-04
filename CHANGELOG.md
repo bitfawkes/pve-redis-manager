@@ -2,6 +2,10 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.0.2] - 2026-12-05
+
+- Icona Redis ufficiale (icons8) nel menu del nodo.
+
 ## [1.0.1] - 2026-12-05
 
 Fase 3 — fix definitivi P0/P1 (audit 2026-12-04 e 2026-12-05):
