@@ -419,14 +419,17 @@ def instance_delete(name: str, keep_data: bool = False,
         return err(e)
 
 
-@app.post("/api/v1/instances/{name}/{action}")
-def instance_action(name: str, action: str, p=Depends(require_admin)):
-    if action not in ("start", "stop", "restart", "enable", "disable"):
-        return err(RuntimeError("azione non valida"), 404)
-    try:
-        return instmod.control(name, action)
-    except RuntimeError as e:
-        return err(e)
+# NOTA: nessuna rotta POST wildcard {name}/{action}: oscurerebbe le rotte
+# specifiche /clone, /backups, /auth/migrate (matching in ordine di
+# registrazione). Ogni azione ha la propria rotta esplicita.
+for _action in ("start", "stop", "restart", "enable", "disable"):
+    @app.post(f"/api/v1/instances/{{name}}/{_action}")
+    def _instance_action(name: str, p=Depends(require_admin),
+                         _action=_action):
+        try:
+            return instmod.control(name, _action)
+        except RuntimeError as e:
+            return err(e)
 
 
 @app.get("/api/v1/instances/{name}/status")

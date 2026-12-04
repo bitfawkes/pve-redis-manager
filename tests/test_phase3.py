@@ -115,16 +115,35 @@ class TestCloneAndPorts(unittest.TestCase):
             # l'istanza clonata viene letta dallo store (creata da _create_locked)
             return self.fs.store.data["instances"].get(name, src)
 
+        iso = os.path.join(self.fs.tmp, "sys")
+        for d in (os.path.join(iso, "conf"), os.path.join(iso, "data"),
+                  os.path.join(iso, "log"), os.path.join(iso, "run"),
+                  os.path.join(iso, "units")):
+            os.makedirs(d, exist_ok=True)
+
         with patch.object(prm_instances, "get_instance", side_effect=_get), \
              patch.object(prm_instances, "_user_exists", return_value=True), \
              patch.object(prm_instances, "_port_free", return_value=True), \
              patch.object(prm_instances, "status", return_value={"active": "inactive"}), \
              patch.object(prm_instances.subprocess, "run") as run, \
+             patch.object(prm_instances.paths, "SYS_CONF_DIR",
+                          os.path.join(iso, "conf")), \
+             patch.object(prm_instances.paths, "SYS_DATA_DIR",
+                          os.path.join(iso, "data")), \
+             patch.object(prm_instances.paths, "SYS_LOG_DIR",
+                          os.path.join(iso, "log")), \
+             patch.object(prm_instances.paths, "SYS_RUN_DIR",
+                          os.path.join(iso, "run")), \
+             patch.object(prm_instances.paths, "SYS_UNIT_DIR",
+                          os.path.join(iso, "units")), \
              patch.object(prm_storage, "get_store", return_value=self.fs.store):
             self.fs.store.data["instances"]["src"] = src
             self.fs.store.save()  # stato persistito: reload cross-process lo legge
             new = prm_instances.clone_instance("src", "clone1")
             run.return_value.returncode = 0
+        # nessun artefatto di sistema reale
+        self.assertFalse(os.path.isdir("/etc/pve-redis/clone1"))
+        self.assertFalse(os.path.exists("/etc/systemd/system/pveredis-clone1.service"))
         # identità indipendenti
         self.assertEqual(new["name"], "clone1")
         self.assertNotEqual(new["port"], 6399 if new["port"] else None)
@@ -285,6 +304,55 @@ class TestStoreConcurrency(unittest.TestCase):
             self.assertEqual(order[i][1], "in")
             self.assertEqual(order[i + 1][1], "out")
             self.assertEqual(order[i][0], order[i + 1][0])
+
+    def test_nested_saves_do_not_invalidate_references(self):
+        # regressione: un salvataggio annidato dentro un'operazione bloccata
+        # NON deve sostituire self.data (altrimenti i riferimenti dei
+        # chiamanti diventano orfani e l'aggiornamento finale si perde)
+        st = self.fs.store
+        st.data["instances"]["t"] = {"acl_users": []}
+        st.save()
+        prm_storage._store = st
+        prm_storage._store_mtime = os.path.getmtime(st.path)
+        try:
+            with prm_lock.locked_store() as stl:
+                bindings = stl.data.setdefault("workloads", {})
+                # operazione annidata che salva (come upsert_user/apply_acl)
+                prm_storage.get_store().save()
+                bindings["99999"] = {"instance": "t"}
+                stl.save()
+        finally:
+            prm_storage._store = None
+            prm_storage._store_mtime = None
+        # il binding finale è stato persistito (nessun aggiornamento perso)
+        disk = prm_storage.Store(self.fs.path)
+        self.assertEqual(disk.data["workloads"]["99999"], {"instance": "t"})
+
+    def test_get_store_refreshes_on_external_write(self):
+        # A09: una scrittura da un "altro processo" viene vista dal singleton
+        st = self.fs.store
+        st.data["instances"]["a"] = {"port": 1}
+        st.save()
+
+        def _mk(path=None):
+            # il default del costruttore è legato a paths.STORE al momento
+            # dell'import: qui si forza il percorso isolato del test
+            return _RealStore(self.fs.path)
+
+        _RealStore = prm_storage.Store
+        with patch.object(prm_storage, "Store", side_effect=_mk), \
+             patch.object(prm_storage, "_store", None), \
+             patch.object(prm_storage, "_store_mtime", None):
+            s1 = prm_storage.get_store()
+            self.assertIn("a", s1.data["instances"])
+            # scrittura esterna (simula un altro processo)
+            ext = prm_storage.Store(self.fs.path)
+            ext.data["instances"]["b"] = {"port": 2}
+            ext.save()
+            # il singleton vede la modifica esterna senza nuove istanze
+            s2 = prm_storage.get_store()
+            self.assertIs(s1, s2)
+            self.assertIn("b", s2.data["instances"])
 
 
 class TestProfileCacheSave(unittest.TestCase):

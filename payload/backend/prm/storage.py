@@ -159,10 +159,44 @@ class Store:
 
 
 _store = None
+_store_mtime = None
 
 
 def get_store():
-    global _store
+    """Store singleton con refresh automatico cross-process.
+
+    Prima di ogni utilizzo confronta l'mtime del file su disco: se un ALTRO
+    processo (CLI, script, secondo worker) ha salvato, lo stato in memoria
+    viene ricaricato (A09). Le modifiche non ancora salvate in memoria non
+    cambiano l'mtime e quindi non vengono mai perse dal refresh.
+
+    NOTA critica: dentro un lock di mutazione (prm.lock) il refresh è
+    DISATTIVATO: il reload sostituirebbe self.data invalidando i riferimenti
+    già ottenuti dai chiamanti annidati (aggiornamenti persi). Il reload
+    avviene solo all'acquisizione più esterna (lock.locked_store)."""
+    global _store, _store_mtime
     if _store is None:
         _store = Store()
+        try:
+            _store_mtime = os.path.getmtime(_store.path)
+        except OSError:
+            _store_mtime = None
+        return _store
+    try:
+        # import lazy: evita il ciclo storage -> lock
+        from . import lock as _lock
+        if getattr(_lock._local, "refcount", 0) > 0:
+            return _store
+    except Exception:
+        pass
+    try:
+        mt = os.path.getmtime(_store.path)
+    except OSError:
+        mt = None
+    if mt is not None and mt != _store_mtime:
+        _store.reload()
+        try:
+            _store_mtime = os.path.getmtime(_store.path)
+        except OSError:
+            _store_mtime = mt
     return _store

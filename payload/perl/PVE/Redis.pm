@@ -89,6 +89,18 @@ my sub proxy_request {
     if (!$res->is_success) {
         my $msg;
         eval { $msg = decode_json($body)->{error}; } if defined($body);
+        if (!defined($msg) || $msg eq '') {
+            # 422 di FastAPI: dettagli in 'detail' (elenco errori pydantic)
+            eval {
+                my $d = decode_json($body)->{detail};
+                if (ref($d) eq 'ARRAY' && @$d) {
+                    $msg = join('; ',
+                        map { ref($_) ? ($_->{msg} // '') : $_ } @$d);
+                } elsif (ref($d) eq 'HASH') {
+                    $msg = $d->{msg} // '';
+                }
+            } if defined($body);
+        }
         $msg = "Redis Manager: errore HTTP ${\$res->code}"
             if !defined($msg) || $msg eq '';
         die "$msg\n";
@@ -99,6 +111,38 @@ my sub proxy_request {
 
     return $data;
 }
+
+# Parametri pass-through dichiarati (pvesh/scrittori JSON dello schema PVE):
+# senza questa lista il CLI PVE scarta i campi non dichiarati e il body
+# arriva vuoto al manager. additionalProperties resta 1 per la GUI (fetch).
+# I tipi sono permissivi: la validazione REALE è nel backend FastAPI.
+my $str_opt = { type => 'string', optional => 1 };
+my $bool_opt = { type => 'boolean', optional => 1 };
+my $obj_opt = { type => 'object', optional => 1 };
+my $arr_opt = { type => 'array', optional => 1 };
+my $passthrough_properties = {
+    path => { type => 'string', description => "Percorso API del Redis Manager." },
+    # auth
+    username => $str_opt, password => $str_opt, pve_token => $str_opt,
+    role => $str_opt,
+    # istanze
+    name => $str_opt, new_name => $str_opt, binary => $str_opt,
+    port => { type => 'integer', optional => 1 },
+    bind => $str_opt, resources => $obj_opt, description => $str_opt,
+    apply_profile => $str_opt, start => $bool_opt, enable => $bool_opt,
+    copy_data => $bool_opt, keep_data => $bool_opt,
+    # configurazione
+    text => $str_opt, directives => $obj_opt, comment => $str_opt,
+    boot_test => $bool_opt, allow_restart => $bool_opt,
+    # ACL / workload / profili
+    on => $bool_opt, nopass => $bool_opt, keys => $arr_opt,
+    channels => $arr_opt, commands => $str_opt, selectors => $arr_opt,
+    instance => $str_opt, vmid => $str_opt, net_policy => $str_opt,
+    id => $str_opt, category => $str_opt, profile => $str_opt,
+    mode => $str_opt, remove_directives => $arr_opt,
+    # backup / restore
+    target => $str_opt, confirm => $bool_opt,
+};
 
 __PACKAGE__->register_method({
     name => 'index',
@@ -134,12 +178,7 @@ for my $m (qw(GET POST PUT DELETE)) {
         description => "Proxy Redis Manager ($m).",
         parameters => {
             additionalProperties => 1,
-            properties => {
-                path => {
-                    type => 'string',
-                    description => "Percorso API del Redis Manager.",
-                },
-            },
+            properties => $passthrough_properties,
         },
         returns => { type => 'object' },
         code => sub {

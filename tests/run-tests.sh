@@ -47,6 +47,12 @@ echo "=== 3b. test unitari backend (fase 2 + fase 3) ==="
 if python3 tests/test_phase2.py >/dev/null 2>&1; then ok "test fase 2 (auth/ACL/firewall/metriche)"; else ko "test fase 2"; fi
 if python3 tests/test_phase3.py >/dev/null 2>&1; then ok "test fase 3 (default auth/clone/requirepass/store/backup)"; else ko "test fase 3"; fi
 if python3 tests/test_concurrency.py >/dev/null 2>&1; then ok "concorrenza interprocesso (150 aggiornamenti)"; else ko "concorrenza interprocesso"; fi
+if [ -x /root/pve-redis-manager/venv/bin/python ]; then
+    /root/pve-redis-manager/venv/bin/python tests/test_api_routes.py >/dev/null 2>&1 \
+        && ok "rotte API (nessuno shadowing wildcard)" || ko "rotte API"
+else
+    echo "  [skip] venv manager non presente (test rotte API)"
+fi
 
 echo "=== 4. patch: idempotenza e rifiuto su ancore mancanti ==="
 TMPD="$(mktemp -d)"
