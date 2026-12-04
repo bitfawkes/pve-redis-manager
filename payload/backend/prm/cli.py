@@ -65,7 +65,13 @@ def cmd_instance(args):
         elif args.action == "orphans":
             _out(I.find_orphans())
         elif args.action == "cleanup-orphan":
-            _out(I.cleanup_orphan(args.pid, confirm=args.confirm,
+            pid = args.pid
+            if pid is None and args.name:
+                pid = int(args.name)
+            if pid is None:
+                _out({"error": "specificare il pid (--pid N o posizionale)"})
+                return
+            _out(I.cleanup_orphan(pid, confirm=args.confirm,
                                   remove_user=not args.keep_user))
         elif args.action == "status":
             _out(I.status(args.name))

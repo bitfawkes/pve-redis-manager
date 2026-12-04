@@ -10,7 +10,14 @@
 # 4. riavvia pveproxy solo se qualcosa è cambiato
 set -euo pipefail
 
-PRM_HOME="${PRM_HOME:-/opt/pve-redis-manager}"
+# F-010: rilevamento runtime coerente con install.sh/upgrade.sh/uninstall.sh
+if [ -n "${PRM_HOME:-}" ]; then
+    :
+elif [ -d /root/pve-redis-manager ]; then
+    PRM_HOME="/root/pve-redis-manager"
+else
+    PRM_HOME="/opt/pve-redis-manager"
+fi
 VERSION="$(cat "$PRM_HOME/VERSION" 2>/dev/null || echo unknown)"
 UI_JS="$PRM_HOME/share/pve-redis.js"
 PERL_MOD="$PRM_HOME/share/API2/Redis.pm"
