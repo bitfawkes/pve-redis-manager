@@ -438,7 +438,8 @@ class TestBackupModule(unittest.TestCase):
             self.fs.store.save()
             with patch.object(prm_backup, "preview_restore") as prev:
                 prev.return_value = {"integrity": {"ok": True},
-                                     "compatibility": {}}
+                                     "compatibility": {},
+                                     "data_files": ["dump.rdb"]}
                 with self.assertRaises(RuntimeError):
                     prm_backup.restore_backup("t", "bx", target="other",
                                               confirm=True)

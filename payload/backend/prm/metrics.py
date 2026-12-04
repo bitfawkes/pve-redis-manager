@@ -155,6 +155,14 @@ def collect():
             c.commit()
 
 
+def cleanup_instance(name):
+    """F-012: rimuove le serie metriche di un'istanza eliminata."""
+    init_db()
+    with _conn() as c:
+        c.execute("DELETE FROM samples WHERE instance = ?", (name,))
+        c.commit()
+
+
 def _loop():
     while True:
         try:

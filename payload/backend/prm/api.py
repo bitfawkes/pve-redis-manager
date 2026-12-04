@@ -4,6 +4,7 @@ La GUI è un client puro: ogni funzionalità amministrativa è qui, versionata
 sotto /api/v1. L'API è esposta SOLO su 127.0.0.1:8443 e raggiungibile dalla
 WebUI PVE tramite il proxy autenticato PVE::API2::Redis su /api2/json/redis.
 """
+import hashlib
 import hmac
 import os
 import shutil
@@ -24,6 +25,7 @@ from . import lock
 from . import metrics as metricsmod
 from . import paths
 from . import profiles as profmod
+from . import secrets as secretmod
 from . import updates as updmod
 from . import validate
 from . import workloads as wlmod
@@ -36,7 +38,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="pve-redis-manager", version="1.0.1",
+app = FastAPI(title="pve-redis-manager", version="1.0.3",
               description="Gestione nativa istanze Redis su Proxmox VE",
               docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=lifespan)
@@ -46,17 +48,14 @@ app = FastAPI(title="pve-redis-manager", version="1.0.1",
 # Helpers
 # ---------------------------------------------------------------------------
 def err(exc: RuntimeError, code=400):
-    return JSONResponse(status_code=code, content={"error": str(exc)})
+    # F-001/F-011: nessun segreto (né direttiva mascherata) nei messaggi
+    return JSONResponse(status_code=code,
+                        content={"error": secretmod.redact_text(str(exc))})
 
 
 def _mask_secrets(obj):
     """Oscura le password nelle risposte API (mai in chiaro verso la UI)."""
-    if isinstance(obj, dict):
-        return {k: ("***" if k == "password" else _mask_secrets(v))
-                for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_mask_secrets(v) for v in obj]
-    return obj
+    return secretmod.redact(obj)
 
 
 def _check_ident(instance, entry=None):
@@ -69,17 +68,49 @@ def _check_ident(instance, entry=None):
         raise RuntimeError("identificativo history non valido")
 
 
+def _proxy_sign(secret, request, user, is_admin):
+    """F-007: firma HMAC-SHA256 del proxy interno.
+
+    Il messaggio firmato lega metodo, percorso API, identità utente e ruolo:
+    nessuno di questi può essere alterato in transito senza invalidare la
+    firma. Formato IDENTICO al proxy Perl (PVE::API2::Redis):
+    HMAC(secret, '<METODO>|<path>/api/v1/...|<user>|<1|0>')."""
+    method = request.method.upper() if getattr(request, "method", None) \
+        else "GET"
+    path = getattr(getattr(request, "url", None), "path", "") or ""
+    msg = f"{method}|{path}|{user}|{'1' if is_admin else '0'}"
+    return hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+
 def require_auth(authorization: str = Header(default=None),
                  request: Request = None):
-    # Proxy interno di pveproxy: autenticato con segreto condiviso + identità
-    # e privilegi REALI dell'utente PVE (Sys.Modify => admin, altrimenti
-    # viewer). Il ruolo non viene mai attribuito d'ufficio.
+    # Proxy interno di pveproxy: autenticato con segreto condiviso + firma
+    # HMAC + identità e privilegi REALI dell'utente PVE (Sys.Modify => admin,
+    # altrimenti viewer). Il ruolo non viene mai attribuito d'ufficio.
     if request is not None:
         token = request.headers.get("x-prm-token", "")
         user = request.headers.get("x-prm-user", "")
+        sign = request.headers.get("x-prm-sign", "")
         secret = paths.proxy_secret()
         if token and secret and hmac.compare_digest(token, secret):
+            # F-007: il proxy interno è accettato SOLO da connessioni
+            # loopback (il manager ascolta già solo su 127.0.0.1: questa è
+            # una verifica esplicita del peer, non del bind)
+            client = getattr(request, "client", None)
+            client_host = client.host if client is not None else ""
+            if client_host not in ("127.0.0.1", "::1"):
+                from fastapi import HTTPException
+                raise HTTPException(status_code=401,
+                                    detail="proxy consentito solo da loopback")
             is_admin = request.headers.get("x-prm-admin", "0") == "1"
+            # F-007: la firma HMAC deve corrispondere a identità e ruolo:
+            # senza firma valida il proxy NON è autenticato
+            expect = _proxy_sign(secret, request, user, is_admin)
+            if not sign or not hmac.compare_digest(sign, expect):
+                from fastapi import HTTPException
+                raise HTTPException(
+                    status_code=401,
+                    detail="firma del proxy mancante o non valida")
             return {"token": "", "username": user or "pve-proxy",
                     "role": "admin" if is_admin else "viewer",
                     "auth": "pve-proxy"}
@@ -124,10 +155,16 @@ def config_view(name):
         if e.kind != "directive":
             continue
         meta = caps["directives"].get(e.name) if caps else None
+        # F-001: i valori segreti sono redatti PRIMA della serializzazione;
+        # il campo 'secret' permette alla GUI di mostrare "configurata"
+        is_secret = secretmod.is_secret_directive(e.name)
         directives.append({
-            "name": e.name, "value": ' '.join(e.args),
+            "name": e.name,
+            "value": secretmod.masked_value(' '.join(e.args)) if is_secret
+                     else ' '.join(e.args),
             "line": e.line_no,
             "known": e.name in known,
+            "secret": is_secret,
             "section": meta.get("section", "Custom") if meta else "Custom",
             "type": meta.get("type", "string") if meta else "string",
             "enum": meta.get("enum") if meta else None,
@@ -138,7 +175,9 @@ def config_view(name):
             "default": meta.get("default") if meta else None,
             "deprecated": bool(meta.get("migration")) if meta else False,
             "migration": meta.get("migration") if meta else None,
-            "active_value": (active or {}).get(e.name) if active else None,
+            "active_value": (secretmod.masked_value((active or {}).get(e.name))
+                              if is_secret
+                              else (active or {}).get(e.name) if active else None),
         })
 
     sections = {}
@@ -177,8 +216,10 @@ def config_view(name):
 
     return {
         "instance": name, "version": inst["version"], "running": bool(active),
-        "disk_text": disk_text, "directives": directives, "sections": sections,
-        "active": active, "comparison": comparison,
+        "disk_text": secretmod.redact_text(disk_text),
+        "directives": directives, "sections": sections,
+        "active": secretmod.redact(active),
+        "comparison": comparison,
         "caps": {"version": caps["redis_version"] if caps else None,
                  "directives": len(known),
                  "generated_at": caps.get("generated_at") if caps else None},
@@ -482,7 +523,8 @@ def instance_config(name: str, p=Depends(require_auth)):
 @app.get("/api/v1/instances/{name}/config/active")
 def instance_config_active(name: str, p=Depends(require_auth)):
     try:
-        return instmod.live_config(name)
+        # F-001: requirepass/masterauth mai in chiaro nelle risposte
+        return secretmod.redact(instmod.live_config(name))
     except RuntimeError as e:
         return err(e)
 
@@ -492,8 +534,9 @@ def instance_config_set(name: str, body: dict, p=Depends(require_admin)):
     """body: {directives: {nome: valore}, comment} -> crea modifica in staging."""
     try:
         instmod.get_instance(name)
-        return changemod.stage_config(name, body, actor=p["username"],
-                                      comment=body.get("comment", ""))
+        staged = changemod.stage_config(name, body, actor=p["username"],
+                                        comment=body.get("comment", ""))
+        return secretmod.redact(staged)
     except RuntimeError as e:
         return err(e)
 
@@ -503,16 +546,27 @@ def instance_config_raw(name: str, body: dict, p=Depends(require_admin)):
     """body: {text, comment} -> modifica completa del file in staging."""
     try:
         instmod.get_instance(name)
-        return changemod.stage_config(name, {"text": body.get("text", "")},
-                                      actor=p["username"],
-                                      comment=body.get("comment", ""))
+        staged = changemod.stage_config(name, {"text": body.get("text", "")},
+                                        actor=p["username"],
+                                        comment=body.get("comment", ""))
+        return secretmod.redact(staged)
     except RuntimeError as e:
         return err(e)
 
 
 @app.post("/api/v1/instances/{name}/config/validate")
 def instance_config_validate(name: str, body: dict, p=Depends(require_auth)):
-    """body: {text?, directives?, boot_test?} -> validazione senza modifiche."""
+    """body: {text?, directives?, boot_test?} -> validazione senza modifiche.
+
+    F-006: il boot test avvia un processo redis-server temporaneo: è
+    un'operazione PRIVILEGIATA riservata agli amministratori. Un utente di
+    sola lettura (Sys.Audit) può validare la sintassi ma mai far avviare
+    processi: il gate avviene nel backend (403 per ruoli non admin), con il
+    proxy che resta permissivo sulla rotta (difesa in profondità)."""
+    if body.get("boot_test") and p["role"] != "admin":
+        from fastapi import HTTPException
+        raise HTTPException(status_code=403,
+                            detail="boot_test richiede privilegi Sys.Modify")
     try:
         inst = instmod.get_instance(name)
         if "directives" in body:
@@ -544,12 +598,12 @@ def instance_config_diff(name: str, body: dict, p=Depends(require_auth)):
         target = body.get("text", "")
         from .diff import structured_diff, unified_diff
         a, b = RedisConf(text=disk), RedisConf(text=target)
-        return {
+        return secretmod.redact({
             "structured": structured_diff(a, b),
             "unified": unified_diff(disk, target,
                                     a_label="attuale (disco)",
                                     b_label="proposta"),
-        }
+        })
     except RuntimeError as e:
         return err(e, 404)
 
@@ -608,13 +662,14 @@ def acl_apply(name: str, p=Depends(require_admin)):
 # ---------------------------------------------------------------------------
 @app.get("/api/v1/profiles")
 def profiles_list(p=Depends(require_auth)):
-    return profmod.list_profiles()
+    # F-001: i profili possono contenere direttive segrete (requirepass)
+    return secretmod.redact(profmod.list_profiles())
 
 
 @app.post("/api/v1/profiles")
 def profile_create(body: dict, p=Depends(require_admin)):
     try:
-        return profmod.create_profile(body)
+        return secretmod.redact(profmod.create_profile(body))
     except RuntimeError as e:
         return err(e)
 
@@ -624,7 +679,7 @@ def profile_create(body: dict, p=Depends(require_admin)):
 @app.get("/api/v1/profiles/compare")
 def profile_compare(a: str, b: str, p=Depends(require_auth)):
     try:
-        return profmod.compare_profiles(a, b)
+        return secretmod.redact(profmod.compare_profiles(a, b))
     except RuntimeError as e:
         return err(e)
 
@@ -632,7 +687,7 @@ def profile_compare(a: str, b: str, p=Depends(require_auth)):
 @app.get("/api/v1/profiles/{pid}")
 def profile_get(pid: str, p=Depends(require_auth)):
     try:
-        return profmod.get_profile(pid)
+        return secretmod.redact(profmod.get_profile(pid))
     except RuntimeError as e:
         return err(e, 404)
 
@@ -640,7 +695,7 @@ def profile_get(pid: str, p=Depends(require_auth)):
 @app.put("/api/v1/profiles/{pid}")
 def profile_update(pid: str, body: dict, p=Depends(require_admin)):
     try:
-        return profmod.update_profile(pid, body)
+        return secretmod.redact(profmod.update_profile(pid, body))
     except RuntimeError as e:
         return err(e)
 
@@ -657,7 +712,8 @@ def profile_delete(pid: str, p=Depends(require_admin)):
 def profile_duplicate(pid: str, body: dict | None = None,
                      p=Depends(require_admin)):
     try:
-        return profmod.duplicate_profile(pid, (body or {}).get("name"))
+        return secretmod.redact(profmod.duplicate_profile(
+            pid, (body or {}).get("name")))
     except RuntimeError as e:
         return err(e)
 
@@ -665,7 +721,7 @@ def profile_duplicate(pid: str, body: dict | None = None,
 @app.get("/api/v1/profiles/{pid}/export")
 def profile_export(pid: str, p=Depends(require_auth)):
     try:
-        return {"profile": profmod.export_profile(pid)}
+        return {"profile": secretmod.redact_text(profmod.export_profile(pid))}
     except RuntimeError as e:
         return err(e, 404)
 
@@ -673,7 +729,7 @@ def profile_export(pid: str, p=Depends(require_auth)):
 @app.post("/api/v1/profiles/import")
 def profile_import(body: dict, p=Depends(require_admin)):
     try:
-        return profmod.import_profile(body.get("profile", ""))
+        return secretmod.redact(profmod.import_profile(body.get("profile", "")))
     except RuntimeError as e:
         return err(e)
 
@@ -682,8 +738,8 @@ def profile_import(body: dict, p=Depends(require_admin)):
 def profile_apply_preview(pid: str, body: dict, p=Depends(require_auth)):
     """Anteprima applicazione profilo: conflitti e diff, nessuna modifica."""
     try:
-        return profmod.apply_profile(body.get("instance", ""), pid,
-                                     mode=body.get("mode", "conflict"))
+        return secretmod.redact(profmod.apply_profile(
+            body.get("instance", ""), pid, mode=body.get("mode", "conflict")))
     except RuntimeError as e:
         return err(e)
 
@@ -694,11 +750,12 @@ def profile_apply(name: str, body: dict, p=Depends(require_admin)):
     try:
         preview = profmod.apply_profile(name, body.get("profile", ""),
                                         mode=body.get("mode", "conflict"))
-        return changemod.stage_config(name, {"text": preview["new_text"]},
-                                      actor=p["username"],
-                                      comment=f"applicazione profilo "
-                                              f"{body.get('profile')} "
-                                              f"(mode={body.get('mode')})")
+        staged = changemod.stage_config(name, {"text": preview["new_text"]},
+                                        actor=p["username"],
+                                        comment=f"applicazione profilo "
+                                                f"{body.get('profile')} "
+                                                f"(mode={body.get('mode')})")
+        return secretmod.redact(staged)
     except RuntimeError as e:
         return err(e)
 
@@ -767,7 +824,9 @@ def changes_list(instance: str | None = None, p=Depends(require_auth)):
 @app.get("/api/v1/changes/{cid}")
 def change_get(cid: str, p=Depends(require_auth)):
     try:
-        return changemod.get_change(cid)
+        change = changemod.get_change(cid)
+        # F-001: i testi/diff storici possono contenere requirepass: redatti
+        return secretmod.redact(change)
     except RuntimeError as e:
         return err(e, 404)
 
@@ -816,7 +875,10 @@ def history_config(instance: str, entry: str, p=Depends(require_auth)):
         if not os.path.isfile(pth):
             return err(RuntimeError("voce di history non trovata"), 404)
         with open(pth) as f:
-            return {"instance": instance, "entry": entry, "text": f.read()}
+            # F-001: il file storico può contenere requirepass: redatto
+            # SOLO nella risposta (il file resta integro per il rollback)
+            return {"instance": instance, "entry": entry,
+                    "text": secretmod.redact_text(f.read())}
     except RuntimeError as e:
         return err(e, 400)
 
@@ -832,9 +894,10 @@ def history_restore(instance: str, entry: str, body: dict | None = None,
             return err(RuntimeError("voce di history non trovata"), 404)
         with open(pth) as f:
             text = f.read()
-        return changemod.stage_config(instance, {"text": text},
-                                      actor=p["username"],
-                                      comment=f"ripristino history {entry}")
+        staged = changemod.stage_config(instance, {"text": text},
+                                        actor=p["username"],
+                                        comment=f"ripristino history {entry}")
+        return secretmod.redact(staged)
     except RuntimeError as e:
         return err(e, 400)
 
@@ -889,7 +952,20 @@ def backup_restore(name: str, bid: str, body: dict | None = None,
         _check_ident(name, bid)
         return backupmod.restore_backup(name, bid,
                                         target=(body or {}).get("target"),
-                                        confirm=bool((body or {}).get("confirm")))
+                                        confirm=bool((body or {}).get("confirm")),
+                                        allow_empty=bool((body or {}).get("allow_empty")))
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.post("/api/v1/instances/{name}/backups/{bid}/repair")
+def backup_repair(name: str, bid: str, body: dict | None = None,
+                  p=Depends(require_admin)):
+    """Riparazione AOF esplicita (mai sul file originale, copia isolata)."""
+    try:
+        _check_ident(name, bid)
+        return backupmod.repair_backup(name, bid,
+                                       confirm=bool((body or {}).get("confirm")))
     except RuntimeError as e:
         return err(e)
 
@@ -923,6 +999,22 @@ def settings_set(body: dict, p=Depends(require_admin)):
         for k, v in body.items():
             if k in st.data["settings"] and k not in ("port", "bind",
                                                        "default_binary"):
+                if k == "pve_host":
+                    # F-016: la validazione dei token PVE avviene SOLO
+                    # contro l'API locale del nodo: host esterni sono un
+                    # vettore di esfiltrazione delle credenziali
+                    if str(v) not in ("127.0.0.1", "localhost", "::1"):
+                        return err(RuntimeError(
+                            "pve_host deve essere l'API locale del nodo "
+                            "(127.0.0.1/localhost/::1)"))
+                if k == "pve_port":
+                    try:
+                        iv = int(v)
+                        if iv < 1 or iv > 65535:
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        return err(RuntimeError(
+                            "pve_port deve essere un intero 1-65535"))
                 if k in ("history_keep", "backup_keep"):
                     try:
                         iv = int(v)

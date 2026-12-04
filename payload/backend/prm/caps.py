@@ -102,8 +102,21 @@ def calibrate(binary):
                 f"daemonize yes\npidfile {workdir}/calib.pid\n"
                 f"logfile {workdir}/calib.log\ndir {workdir}\n"
                 f"save \"\"\nappendonly no\n")
+    # F-006: anche la calibrazione (operazione admin) gira non-root quando
+    # il manager è root: processi temporanei mai con privilegi elevati.
+    # preexec_fn esegue setgid/setuid(nobody) NEL FIGLIO prima dell'exec;
+    # il workdir viene ceduto a nobody per permettere pidfile/logfile.
+    from . import validate as _v
+    preexec = _v._drop_privs
     try:
-        boot = subprocess.run([binary, conf], capture_output=True, text=True, timeout=20)
+        import pwd as _pwd
+        nb = _pwd.getpwnam("nobody")
+        os.chown(workdir, nb.pw_uid, nb.pw_gid)
+    except (KeyError, OSError):
+        preexec = None
+    try:
+        boot = subprocess.run([binary, conf], capture_output=True, text=True,
+                              timeout=20, preexec_fn=preexec)
         if boot.returncode != 0:
             raise RuntimeError(f"avvio calibrazione fallito: {boot.stdout} {boot.stderr}")
         deadline = time.time() + 15
@@ -135,7 +148,8 @@ def calibrate(binary):
             }
         report = {
             "redis_version": version,
-            "binary": binary,
+            # F-015: percorso reale normalizzato (mai path simbolici/stantii)
+            "binary": os.path.realpath(binary),
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "source": "CONFIG GET * + probe CONFIG SET",
             "directives": directives,

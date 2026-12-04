@@ -2,6 +2,27 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.0.3] - 2026-12-05
+
+Fase 4 — fix delle anomalie dell'audit forense:
+
+- F-001: redazione centralizzata dei segreti in tutte le risposte API
+  (config, config/active, changes, history, diff, profili, eventi,
+  errori); GUI con campi password mai precompilati.
+- F-006: boot_test riservato a Sys.Modify; processo di test non-root
+  (nobody), ambiente isolato 0700, cleanup mirato.
+- F-007: proxy interno autenticato con HMAC-SHA256 (metodo|path|
+  utente|ruolo) + vincolo loopback.
+- F-003: rilevamento e cleanup verificato dei processi redis orfani.
+- F-004: rilevamento incoerenza maxmemory/MemoryMax (API, GUI,
+  blocco in staging quando supera il limite dell'unit).
+- F-005: verifica AOF non distruttiva; riparazione esplicita su
+  copia isolata con hash ricalcolati e originale conservato.
+- F-002/F-008/F-009/F-011/F-012/F-013/F-014/F-015/F-016: correzioni
+  minori (lock 0600, backfill settings, errori redatti, pulizia
+  history/metriche, codice morto rimosso, percorso binario reale,
+  pve_host locale).
+
 ## [1.0.2] - 2026-12-05
 
 - Icona Redis ufficiale (icons8) nel menu del nodo.

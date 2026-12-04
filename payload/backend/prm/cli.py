@@ -62,6 +62,11 @@ def cmd_instance(args):
             _out(I.control(args.name, args.action))
         elif args.action == "auth-migrate":
             _out(I.ensure_instance_auth(args.name))
+        elif args.action == "orphans":
+            _out(I.find_orphans())
+        elif args.action == "cleanup-orphan":
+            _out(I.cleanup_orphan(args.pid, confirm=args.confirm,
+                                  remove_user=not args.keep_user))
         elif args.action == "status":
             _out(I.status(args.name))
         elif args.action == "logs":
@@ -163,6 +168,9 @@ def cmd_backup(args):
                                   target=args.target, confirm=args.confirm))
         elif args.action == "delete":
             _out(B.delete_backup(args.instance, args.backup))
+        elif args.action == "repair":
+            _out(B.repair_backup(args.instance, args.backup,
+                                 confirm=args.confirm))
     except Exception as e:
         _out({"error": str(e)})
 
@@ -182,7 +190,8 @@ def build_parser():
     ip.add_argument("action", choices=["list", "create", "delete", "clone",
                                        "start", "stop", "restart", "enable",
                                        "disable", "status", "logs", "show",
-                                       "auth-migrate"])
+                                       "auth-migrate", "orphans",
+                                       "cleanup-orphan"])
     ip.add_argument("name", nargs="?")
     ip.add_argument("--port", type=int)
     ip.add_argument("--bind")
@@ -195,6 +204,9 @@ def build_parser():
     ip.add_argument("--copy-data", action="store_true")
     ip.add_argument("--new-name")
     ip.add_argument("--lines", type=int, default=200)
+    ip.add_argument("--pid", type=int)
+    ip.add_argument("--confirm", action="store_true")
+    ip.add_argument("--keep-user", action="store_true")
     ip.set_defaults(fn=cmd_instance)
 
     cf = sub.add_parser("config")
@@ -232,7 +244,7 @@ def build_parser():
 
     bp = sub.add_parser("backup")
     bp.add_argument("action", choices=["list", "create", "verify", "preview",
-                                       "restore", "delete"])
+                                       "restore", "delete", "repair"])
     bp.add_argument("instance", nargs="?")
     bp.add_argument("--backup", dest="backup")
     bp.add_argument("--mode", default="full", choices=["full", "rdb", "aof"])

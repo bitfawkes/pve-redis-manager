@@ -6,6 +6,7 @@ Le direttive non catalogate NON sono un errore: vengono preservate e segnalate.
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -189,17 +190,114 @@ def _os_checks(conf, caps):
     return notes
 
 
+def _drop_privs():
+    """F-006: preexec_fn che fa girare il processo figlio come 'nobody'.
+
+    Se il processo padre è root (manager), il demone di test/calibrazione
+    NON deve ereditare i privilegi: il figlio passa a nobody:nogroup prima
+    dell'exec. Se già non-root, nessun cambiamento."""
+    import pwd as _pwd
+    if os.getuid() != 0:
+        return
+    try:
+        nb = _pwd.getpwnam("nobody")
+        os.setgid(nb.pw_gid)
+        os.setuid(nb.pw_uid)
+    except (KeyError, OSError):
+        pass
+
+
+def _stop_test_daemon(workdir, port, env):
+    """Arresto SICURO del solo demone di test: prima shutdown via redis-cli,
+    poi SIGTERM/SIGKILL sull'ESATTO pid registrato nel pidfile del workdir.
+    Mai pkill generico: nessun rischio di colpire processi altrui."""
+    try:
+        subprocess.run(["redis-cli", "-p", str(port), "shutdown", "nosave"],
+                       env=env, capture_output=True, timeout=5)
+    except Exception:
+        pass
+    try:
+        pidfile = os.path.join(workdir, "t.pid")
+        if os.path.isfile(pidfile):
+            tpid = int(open(pidfile).read().strip())
+            if tpid > 1:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.kill(tpid, sig)
+                    except OSError:
+                        break
+                    time.sleep(0.3)
+    except (OSError, ValueError):
+        pass
+
+
+def _safe_binary(binary):
+    """F-006: accetta SOLO binari redis-server assoluti, esistenti ed
+    eseguibili, che si dichiarano Redis server (--version).
+
+    Nota: su Debian 13 /usr/bin/redis-server è un symlink multicall verso
+    redis-check-rdb (il dispatch avviene per argv[0]): la verifica NON può
+    basarsi sul basename del realpath, ma sull'output di --version.
+    Ritorna il realpath o None."""
+    if not binary or not os.path.isabs(binary):
+        return None
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        return None
+    try:
+        r = subprocess.run([binary, "--version"], capture_output=True,
+                           text=True, timeout=10)
+        if r.returncode == 0 and "Redis server" in (r.stdout + r.stderr):
+            return os.path.realpath(binary)
+    except Exception:
+        pass
+    return None
+
+
 def boot_test_conf(text, binary=None, timeout=25):
     """Boot test: avvia redis-server con la configurazione su porta temporanea
-    e verifica che raggiunga 'Ready to accept connections', poi arresta."""
+    e verifica che raggiunga 'Ready to accept connections', poi arresta.
+
+    F-006 hardening:
+    - directory temporanea dedicata (mkdtemp) con permessi 0700 e ownership
+      dell'utente NON privilegiato che esegue il test;
+    - il processo redis NON gira come root: subprocess con user/group
+      'nobody' (nessun demone di test con privilegi);
+    - percorso binario verificato (esistente ed eseguibile), mai
+      interpolazione shell, argv separati;
+    - porta libera effimera, dir/pidfile/logfile sovrascritti in modo da
+      confinare TUTTE le scritture nella directory temporanea;
+    - timeout rigido e cleanup che rimuove SOLO la directory temporanea."""
     binary = binary or shutil.which("redis-server")
-    if not binary:
-        return {"error": "binario redis-server non trovato"}
+    # F-006: solo binari redis-server assoluti e verificati. Si mantiene il
+    # percorso ORIGINALE per l'esecuzione: il multicall Debian si comporta
+    # da server solo se argv[0] termina con 'redis-server' (il symlink).
+    if not _safe_binary(binary):
+        return {"error": "binario redis-server non valido o non trovato"}
+    # utente non privilegiato per il processo di test (F-006: mai root)
+    import pwd as _pwd
+    run_user, run_group = "nobody", None
+    try:
+        run_group = _pwd.getpwnam(run_user).pw_gid
+    except Exception:
+        run_user, run_group = None, None
+
     workdir = tempfile.mkdtemp(prefix="prm-boottest-")
+    os.chmod(workdir, 0o700)
+    if run_user:
+        try:
+            shutil.chown(workdir, user=run_user, group=run_group)
+        except (OSError, LookupError):
+            pass
     port = capslib.free_port()
     conf_path = os.path.join(workdir, "test.conf")
     with open(conf_path, "w") as f:
         f.write(text)
+    os.chmod(conf_path, 0o600)
+    if run_user:
+        try:
+            shutil.chown(conf_path, user=run_user, group=run_group)
+        except (OSError, LookupError):
+            pass
     try:
         password = None
         m = re.search(r'^requirepass\s+(\S+)', text, re.M)
@@ -209,7 +307,11 @@ def boot_test_conf(text, binary=None, timeout=25):
                "--pidfile", f"{workdir}/t.pid", "--logfile", f"{workdir}/t.log",
                "--daemonize", "yes", "--dir", workdir,
                "--protected-mode", "yes"]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        kwargs = {"capture_output": True, "text": True, "timeout": timeout}
+        if run_user:
+            kwargs["user"] = run_user
+            kwargs["group"] = run_group
+        p = subprocess.run(cmd, **kwargs)
         if p.returncode != 0:
             log = _read(f"{workdir}/t.log")
             return {"error": "avvio fallito", "log": log or (p.stdout + p.stderr)}
@@ -234,11 +336,14 @@ def boot_test_conf(text, binary=None, timeout=25):
                 return {"ok": True, "log": log, "warnings": warnings[:8]}
             time.sleep(0.3)
         log = _read(f"{workdir}/t.log")
-        subprocess.run(["pkill", "-f", conf_path], capture_output=True)
+        _stop_test_daemon(workdir, port, env)
         return {"error": "timeout: istanza non pronta", "log": log}
     finally:
         time.sleep(0.3)
-        shutil.rmtree(workdir, ignore_errors=True)
+        # cleanup SICURO: rimuove solo la directory temporanea creata qui
+        if workdir and os.path.isdir(workdir) and \
+                workdir.startswith(tempfile.gettempdir()):
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _read(path):

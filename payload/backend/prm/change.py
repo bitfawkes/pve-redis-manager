@@ -15,6 +15,7 @@ from . import caps as capslib
 from . import instances
 from . import lock
 from . import paths
+from . import secrets as secretmod
 from . import validate
 from .diff import structured_diff, unified_diff
 from .redisconf import RedisConf
@@ -46,6 +47,12 @@ def _stage_config(instance_name, payload, actor="admin", comment=""):
     elif "directives" in payload:
         conf = RedisConf(text=old_text)
         for name, value in payload["directives"].items():
+            # F-001: un valore mascherato ("***") arrivato dal client NON
+            # deve sovrascrivere la credenziale reale: la direttiva viene
+            # mantenuta com'è (la rotazione passa da un valore esplicito)
+            if secretmod.is_secret_directive(name) and \
+                    value == secretmod.REDACT:
+                continue
             if value is None or value == "":
                 conf.delete(name)
             else:
@@ -56,6 +63,17 @@ def _stage_config(instance_name, payload, actor="admin", comment=""):
 
     old_conf = RedisConf(text=old_text)
     new_conf = RedisConf(text=new_text)
+
+    # F-001: se il testo inviato contiene requirepass mascherato ("***",
+    # ad esempio da una risposta redatta riproposta in raw), si conserva la
+    # password reale: una modifica non-password non deve MAI azzerare o
+    # sostituire la credenziale con il segnaposto
+    if new_conf.get("requirepass") == secretmod.REDACT:
+        old_pw = old_conf.get("requirepass")
+        if old_pw and old_pw != secretmod.REDACT:
+            new_conf.set("requirepass", old_pw)
+            new_text = new_conf.text()
+            new_conf = RedisConf(text=new_text)
 
     # P0: requirepass obbligatorio — una modifica non può rimuovere
     # l'autenticazione amministrativa dell'istanza
@@ -75,6 +93,33 @@ def _stage_config(instance_name, payload, actor="admin", comment=""):
         changed[c["name"]] = (None, c["new"])
     for c in sdiff["removed"]:
         changed[c["name"]] = (c["old"], None)
+
+    # F-004: una modifica di maxmemory viene confrontata con il limite
+    # dell'unit systemd (MemoryMax): oltre il limite è ERRORE (OOM-kill),
+    # sotto il margine di sicurezza (1.5x per fork/overhead) è WARNING
+    if "maxmemory" in changed:
+        from .redisconf import normalize_redis_value as _nrm
+        _new = changed["maxmemory"][1]
+        if _new not in (None, "", "0"):
+            try:
+                _mem = int(_nrm("maxmemory", str(_new)))
+            except (TypeError, ValueError):
+                _mem = 0
+            if _mem > 0:
+                unit_limit = instances._unit_memory_limit(instance_name)
+                if unit_limit and _mem > unit_limit:
+                    result.setdefault("errors", []).append(
+                        {"type": "memory", "directive": "maxmemory",
+                         "message": (f"maxmemory {_new} supera il MemoryMax "
+                                     f"dell'unit ({unit_limit // 1024**2}M): "
+                                     f"il processo verrebbe OOM-killed")})
+                elif unit_limit and _mem * 1.5 > unit_limit:
+                    result.setdefault("warnings", []).append(
+                        {"type": "memory", "directive": "maxmemory",
+                         "message": (f"margine ridotto: MemoryMax "
+                                     f"({unit_limit // 1024**2}M) dovrebbe "
+                                     f"essere ~1.5x maxmemory")})
+    result["ok"] = not result.get("errors")
     impact = validate.classify_impact(changed, caps)
 
     change = {

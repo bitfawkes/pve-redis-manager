@@ -41,6 +41,10 @@ class OpLock:
         os.makedirs(lock_dir, exist_ok=True, mode=0o750)
         lock_path = os.path.join(lock_dir, _LOCK_SCOPE + ".lock")
         fh = open(lock_path, "w")
+        try:
+            os.fchmod(fh.fileno(), 0o600)  # F-008: lock file mai world-readable
+        except OSError:
+            pass
         deadline = time.time() + _TIMEOUT
         while True:
             try:

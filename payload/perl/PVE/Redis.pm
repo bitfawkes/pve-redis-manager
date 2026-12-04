@@ -7,6 +7,7 @@ use HTTP::Request;
 use JSON;
 use LWP::UserAgent;
 use URI::Escape qw(uri_escape);
+use Digest::SHA qw(sha256);
 
 use PVE::RESTEnvironment;
 use PVE::RPCEnvironment;
@@ -18,9 +19,9 @@ use base qw(PVE::RESTHandler);
 # Proxy dell'API del Redis Manager (pve-redis-manager) attraverso pveproxy:
 # l'API del manager resta su 127.0.0.1:8443 e qui viene esposta come
 # /api2/json/redis/... con l'autenticazione e i permessi nativi di PVE.
-# Il manager autentica il proxy tramite il segreto condiviso in
-# /etc/pve-redis/proxy.secret e riceve l'identità e i privilegi reali
-# dell'utente PVE (X-PRM-User / X-PRM-Admin).
+# Il manager autentica il proxy tramite HMAC-SHA256 del segreto condiviso in
+# /etc/pve-redis/proxy.secret (F-007): la firma lega metodo|path|utente|ruolo,
+# così l'identità e i privilegi non possono essere alterati in transito.
 
 my $secret_path = "/etc/pve-redis/proxy.secret";
 
@@ -35,6 +36,19 @@ my sub read_secret {
     close($fh);
     die "proxy secret vuoto\n" if !defined($s) || $s eq '';
     return $s;
+}
+
+# HMAC-SHA256 in Perl puro (Digest::SHA è core su PVE)
+my sub hmac_sha256_hex {
+    my ($key, $msg) = @_;
+    my $bs = 64;
+    if (length($key) > $bs) {
+        $key = sha256($key);
+    }
+    $key .= "\0" x ($bs - length($key)) if length($key) < $bs;
+    my $ipad = $key ^ ("\x36" x $bs);
+    my $opad = $key ^ ("\x5c" x $bs);
+    return unpack('H*', sha256($opad . sha256($ipad . $msg)));
 }
 
 my sub proxy_request {
@@ -82,6 +96,11 @@ my sub proxy_request {
     $req->header('X-PRM-User' => $user);
     $req->header('X-PRM-Admin' => $is_admin ? '1' : '0');
     $req->header('X-PRM-Token' => read_secret());
+    # F-007: firma HMAC che lega metodo, percorso, utente e ruolo
+    # (il percorso firmato è lo stesso visto dal manager: /api/v1/$path)
+    my $sign = hmac_sha256_hex(read_secret(),
+        $method . '|' . '/api/v1/' . $path . '|' . $user . '|' . ($is_admin ? '1' : '0'));
+    $req->header('X-PRM-Sign' => $sign);
 
     my $res = $ua->request($req);
     my $body = $res->decoded_content;

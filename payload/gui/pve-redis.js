@@ -1172,6 +1172,7 @@ Ext.define('PVE.redis.UI', {
     },
 
     editDirective: function(instance, d, onDone) {
+        var isSecret = !!d.secret;
         var win = Ext.create('Ext.window.Window', {
             title: gettext('Direttiva') + ' ' + d.name,
             modal: true, width: 560, layout: 'fit',
@@ -1185,19 +1186,30 @@ Ext.define('PVE.redis.UI', {
                     { xtype: 'displayfield', fieldLabel: gettext('Tipo'),
                       value: d.type || 'string' },
                     { xtype: 'displayfield', fieldLabel: gettext('Attivo ora'),
-                      value: d.active_value === null || d.active_value ===
-                        undefined ? '-' : String(d.active_value) },
+                      value: isSecret
+                          ? gettext('configurata (nascosta)')
+                          : (d.active_value === null ||
+                             d.active_value === undefined
+                             ? '-' : String(d.active_value)) },
                     { xtype: 'displayfield', fieldLabel: gettext('Applicazione'),
                       value: d.hot ? gettext('a caldo (CONFIG SET)')
                         : gettext('richiede riavvio') },
-                    d.enum && d.enum.length ? {
+                    isSecret ? {
+                        // F-001: la password corrente non viene MAI mostrata
+                        // né precompilata: campo vuoto = non modificare
+                        xtype: 'textfield', inputType: 'password',
+                        name: 'value',
+                        fieldLabel: gettext('Nuovo valore'),
+                        emptyText: gettext('vuoto = password invariata'),
+                        value: '',
+                    } : (d.enum && d.enum.length ? {
                         xtype: 'combo', name: 'value', fieldLabel:
                         gettext('Valore'), value: d.value,
                         store: d.enum, editable: true, forceSelection: false,
                     } : {
                         xtype: 'textfield', name: 'value', fieldLabel:
                         gettext('Valore'), value: d.value,
-                    },
+                    }),
                     { xtype: 'textarea', readOnly: true, fieldLabel:
                       gettext('Descrizione'), value: d.description || '',
                       height: 60 },
@@ -1206,6 +1218,12 @@ Ext.define('PVE.redis.UI', {
             buttons: [
                 { text: gettext('Salva (staging)'), handler: function() {
                     var v = win.down('form').getForm().getValues().value;
+                    if (isSecret && !v) {
+                        Ext.Msg.alert(gettext('Nessuna modifica'),
+                            gettext('Inserire un nuovo valore per modificare') +
+                            ' ' + d.name);
+                        return;
+                    }
                     var body = { directives: {}, comment:
                         'modifica direttiva ' + d.name };
                     body.directives[d.name] = v;
@@ -2185,12 +2203,18 @@ Ext.define('PVE.redis.CardInstances', {
                   itemId: 'd-up', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Memoria'),
                   itemId: 'd-mem', columnWidth: 0.33, labelWidth: 110 },
+                { xtype: 'displayfield', fieldLabel: gettext('Limite Redis'),
+                  itemId: 'd-maxmem', columnWidth: 0.33, labelWidth: 110 },
+                { xtype: 'displayfield', fieldLabel: gettext('Limite unit'),
+                  itemId: 'd-unitmem', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Unit systemd'),
                   itemId: 'd-unit', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Profilo'),
                   itemId: 'd-prof', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Descrizione'),
                   itemId: 'd-desc', columnWidth: 0.66, labelWidth: 110 },
+                { xtype: 'box', itemId: 'd-memwarn', columnWidth: 1,
+                  style: 'color:#ce3c3c; padding-top:4px;' },
             ],
         });
         me.items = [me.grid, me.detail];
@@ -2224,6 +2248,19 @@ Ext.define('PVE.redis.CardInstances', {
         }
         set('#d-up', up);
         set('#d-mem', lv.used_memory_human || '-');
+        set('#d-maxmem', lv.maxmemory_human || '-');
+        // F-004: limiti Redis vs unit systemd, con avviso di incoerenza
+        var uMax = lv.unit_memory_max;
+        set('#d-unitmem', uMax ? PVE.redis.Utils.fmtBytes(uMax) : '-');
+        var mc = lv.memory_consistency;
+        var warn = me.detailFields['#d-memwarn'];
+        if (warn) {
+            if (mc && mc.message) {
+                warn.update('\u26a0 ' + Ext.htmlEncode(mc.message));
+            } else {
+                warn.update('');
+            }
+        }
         set('#d-unit', 'pveredis-' + (d.name || '') + '.service');
         set('#d-prof', d.profile || '-');
         set('#d-desc', d.description || '-');
@@ -2291,10 +2328,21 @@ Ext.define('PVE.redis.CardConfig', {
                       return html;
                   } },
                 { text: gettext('Valore (disco)'), dataIndex: 'value',
-                  width: 200 },
+                  width: 200,
+                  renderer: function(v, m, rec) {
+                      if (rec.get('secret')) {
+                          return '<span class="prm-warn">\u25CF</span> ' +
+                              gettext('configurata (nascosta)');
+                      }
+                      return Ext.htmlEncode(String(v || ''));
+                  } },
                 { text: gettext('Attivo'), dataIndex: 'active_value',
                   width: 200,
-                  renderer: function(v) {
+                  renderer: function(v, m, rec) {
+                      if (rec.get('secret')) {
+                          return '<span class="prm-warn">\u25CF</span> ' +
+                              gettext('configurata (nascosta)');
+                      }
                       if (v === null || v === undefined) { return '-'; }
                       return Ext.htmlEncode(String(v));
                   } },

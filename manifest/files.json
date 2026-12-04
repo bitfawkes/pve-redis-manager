@@ -1,29 +1,29 @@
 {
-  "description": "Inventario dei file installati dall'integrazione pve-redis. Riferiti a PRM_HOME=/opt/pve-redis-manager e MANAGER_PORT=8443.",
+  "description": "Inventario dei file installati dall'integrazione pve-redis. Riferiti a PRM_HOME=/root/pve-redis-manager (installazione reale su questo nodo; /opt/pve-redis-manager resta il default documentato) e MANAGER_PORT=8443.",
   "install_dir": {
-    "/opt/pve-redis-manager/VERSION": "file 0644",
-    "/opt/pve-redis-manager/requirements.txt": "file 0644",
-    "/opt/pve-redis-manager/bin/prm": "exec 0755 (CLI)",
-    "/opt/pve-redis-manager/bin/prm-ui-patch": "exec 0755 (riapplica UI/API2 dopo aggiornamenti PVE)",
-    "/opt/pve-redis-manager/prm/": "pacchetto Python completo (18 moduli)",
-    "/opt/pve-redis-manager/share/pve-redis.js": "file 0644 (UI ExtJS, sorgente)",
-    "/opt/pve-redis-manager/share/API2/Redis.pm": "file 0644 (proxy Perl, sorgente)",
-    "/opt/pve-redis-manager/share/patches/": "patch deterministiche index.html.tpl e API2.pm",
-    "/opt/pve-redis-manager/venv/": "virtualenv Python dedicato",
-    "/opt/pve-redis-manager/etc/secret.key": "file 0600, generato in install (JWT locale)",
-    "/opt/pve-redis-manager/var/": "dati runtime (store.json 0600, metrics.db, history, caps, log, backup patch pve-ui/)"
+    "/root/pve-redis-manager/VERSION": "file 0644",
+    "/root/pve-redis-manager/requirements.txt": "file 0644",
+    "/root/pve-redis-manager/bin/prm": "exec 0755 (CLI)",
+    "/root/pve-redis-manager/bin/prm-ui-patch": "exec 0755 (riapplica UI/API2 dopo aggiornamenti PVE)",
+    "/root/pve-redis-manager/prm/": "pacchetto Python completo (21 moduli)",
+    "/root/pve-redis-manager/share/pve-redis.js": "file 0644 (UI ExtJS, sorgente)",
+    "/root/pve-redis-manager/share/API2/Redis.pm": "file 0644 (proxy Perl, sorgente)",
+    "/root/pve-redis-manager/share/patches/": "patch deterministiche index.html.tpl e API2.pm",
+    "/root/pve-redis-manager/venv/": "virtualenv Python dedicato",
+    "/root/pve-redis-manager/etc/secret.key": "file 0600, generato in install (JWT locale)",
+    "/root/pve-redis-manager/var/": "dati runtime (store.json 0600, metrics.db, history, caps, log, backup patch pve-ui/)"
   },
   "pve_modified": [
     {
       "file": "/usr/share/pve-manager/index.html.tpl",
       "change": "una riga <script src=\"/pve2/js/pve-redis.js?ver=1.0.0\"> prima dell'ancora nativa del bootstrap PVE",
-      "backup": "/opt/pve-redis-manager/var/pve-ui/index.html.tpl.orig",
+      "backup": "/root/pve-redis-manager/var/pve-ui/index.html.tpl.orig",
       "reapplied_by": "pve-redis-ui.path"
     },
     {
       "file": "/usr/share/perl5/PVE/API2.pm",
       "change": "use PVE::API2::Redis; e registrazione route 'redis' con fragmentDelimiter => ''",
-      "backup": "/opt/pve-redis-manager/var/pve-ui/API2.pm.orig",
+      "backup": "/root/pve-redis-manager/var/pve-ui/API2.pm.orig",
       "reapplied_by": "pve-redis-api2.path"
     }
   ],
@@ -45,5 +45,6 @@
     "/run/pve-redis/<istanza>.pid, .sock",
     "/etc/systemd/system/pveredis-<istanza>.service",
     "utente di sistema rds-<istanza>, gruppo redismgr"
-  ]
+  ],
+  "integration_version": "1.0.3"
 }

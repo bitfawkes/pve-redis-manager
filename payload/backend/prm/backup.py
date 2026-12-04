@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -137,7 +138,12 @@ def get_backup(inst_name, bid):
 
 
 def verify_backup(inst_name, bid):
-    """Ricalcola e verifica i checksum dei file del backup (nessuna modifica)."""
+    """Ricalcola e verifica i checksum dei file del backup (NON distruttiva).
+
+    F-005: la verifica NON modifica mai i file del backup. Per l'AOF viene
+    eseguito un redis-check-aof di SOLA LETTURA sul file originale; se il
+    file risulta troncato/corrotto lo segnala senza ripararlo (la
+    riparazione è un'operazione separata: repair_backup)."""
     bd, meta = get_backup(inst_name, bid)
     results = {}
     ok = True
@@ -163,6 +169,7 @@ def verify_backup(inst_name, bid):
                                    "rdb_check_output": (r.stdout + r.stderr)[-200:]}
             if r.returncode != 0:
                 ok = False
+    # verifica AOF di sola lettura: MAI --fix sul backup (F-005)
     aof = os.path.join(bd, "appendonlydir")
     if os.path.isdir(aof):
         checker = shutil.which("redis-check-aof")
@@ -170,18 +177,83 @@ def verify_backup(inst_name, bid):
         if checker and os.path.isfile(manifest):
             r = subprocess.run([checker, manifest], capture_output=True,
                                text=True)
+            results["appendonlydir"] = {
+                "aof_check": r.returncode == 0,
+                "aof_check_output": (r.stdout + r.stderr)[-200:],
+                "note": ("se aof_check=false il backup resta come copiato; "
+                         "usare la riparazione esplicita (repair_backup)")}
             if r.returncode != 0:
-                # fix su copia (mai sul backup originale)
-                r2 = subprocess.run([checker, "--fix", manifest],
-                                    capture_output=True, text=True)
-                results["appendonlydir"] = {
-                    "aof_check": False, "aof_fix": r2.returncode == 0,
-                    "aof_check_output": (r.stdout + r.stderr)[-200:]}
-                if r2.returncode != 0:
-                    ok = False
-            else:
-                results["appendonlydir"] = {"aof_check": True}
+                # il backup è integro come copia (hash coerenti) ma l'AOF
+                # ha una coda troncata: segnalato, non riparato qui
+                results["appendonlydir"]["repairable"] = True
     return {"instance": inst_name, "id": bid, "ok": ok, "files": results}
+
+
+def repair_backup(inst_name, bid, confirm=False):
+    """F-005: riparazione AOF esplicita e separata, MAI sul file originale.
+
+    1. copia di lavoro isolata dell'appendonlydir;
+    2. redis-check-aof --fix SOLO sulla copia;
+    3. verifica della copia riparata;
+    4. sostituzione nel backup con hash ricalcolati e metadati aggiornati;
+    5. l'originale riparabile viene conservato come .orig-<ts>."""
+    if not confirm:
+        raise RuntimeError("conferma esplicita richiesta (confirm=true)")
+    with lock.locked_store() as st:
+        bd, meta = get_backup(inst_name, bid)
+        aof = os.path.join(bd, "appendonlydir")
+        manifest = os.path.join(aof, "appendonly.aof.manifest")
+        checker = shutil.which("redis-check-aof")
+        if not (os.path.isdir(aof) and os.path.isfile(manifest) and checker):
+            raise RuntimeError("questo backup non contiene un AOF riparabile")
+        # 1. copia di lavoro isolata (in /tmp, mai dentro il backup)
+        work = tempfile.mkdtemp(prefix="prm-aof-fix-")
+        work_aof = os.path.join(work, "appendonlydir")
+        try:
+            shutil.copytree(aof, work_aof, symlinks=True)
+            wmanifest = os.path.join(work_aof, "appendonly.aof.manifest")
+            # 2. fix sulla copia (conferma esplicita su stdin: lo strumento
+            # chiede 'Continue? [y/N]' e non deve bloccare il manager)
+            r = subprocess.run([checker, "--fix", wmanifest],
+                               capture_output=True, text=True, timeout=120,
+                               input="y\n")
+            if r.returncode != 0:
+                raise RuntimeError("riparazione AOF fallita: " +
+                                   (r.stdout + r.stderr)[-300:])
+            # 3. verifica della copia riparata
+            v = subprocess.run([checker, wmanifest], capture_output=True,
+                               text=True, timeout=120)
+            if v.returncode != 0:
+                raise RuntimeError("copia riparata non verificabile: " +
+                                   (v.stdout + v.stderr)[-300:])
+            # 4. conserva l'originale e sostituisce con la copia riparata
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            orig = aof + f".orig-{stamp}"
+            shutil.move(aof, orig)
+            shutil.copytree(work_aof, aof, symlinks=True)
+            # 5. hash ricalcolati e metadati aggiornati
+            files = dict(meta.get("files") or {})
+            for root, _dirs, fns in os.walk(aof):
+                for fn in fns:
+                    p = os.path.join(root, fn)
+                    rel = os.path.relpath(p, bd)
+                    files[rel] = {"sha256": _sha256(p),
+                                  "size": os.path.getsize(p)}
+            meta["files"] = files
+            meta["repair"] = {"repaired_at": _now(),
+                              "original_kept_as": os.path.basename(orig),
+                              "check_after_fix": True}
+            meta["integrity"] = {"ok": True,
+                                 "verified_at": _now(),
+                                 "source": "repair_backup"}
+            with open(os.path.join(bd, "meta.json"), "w") as f:
+                json.dump(meta, f, indent=2, sort_keys=True)
+            st.log_event("warning", f"istanza '{inst_name}': backup {bid} "
+                                    f"AOF riparato (originale conservato)")
+            return {"repaired": True, "instance": inst_name, "id": bid,
+                    "original": os.path.basename(orig)}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def create_backup(name, mode="full", comment=""):
@@ -309,6 +381,15 @@ def preview_restore(inst_name, bid, target=None):
     ver = verify_backup(inst_name, bid)
     st = get_store()
     compat = {}
+    # F-005b: un backup SENZA file dati (dump.rdb/appendonlydir) produrrebbe
+    # un dataset vuoto: segnalato in preview e bloccato nel restore
+    data_files = [f for f in (meta.get("files") or {})
+                  if f == "dump.rdb" or f.startswith("appendonlydir/")]
+    if not data_files:
+        compat["warning"] = ("il backup NON contiene file dati (dump.rdb/"
+                             "appendonlydir): il ripristino lascerebbe un "
+                             "dataset vuoto (consentito solo con "
+                             "allow_empty=true)")
     if target and target != inst_name:
         compat["target"] = target
         compat["new_instance"] = not (target in st.data["instances"])
@@ -332,15 +413,18 @@ def preview_restore(inst_name, bid, target=None):
         "created": meta.get("created"), "mode": meta.get("mode"),
         "redis_version": meta.get("redis_version"),
         "files": meta.get("files"), "comment": meta.get("comment", "")},
+        "data_files": data_files,
         "integrity": ver, "compatibility": compat}
 
 
-def restore_backup(inst_name, bid, target=None, confirm=False):
+def restore_backup(inst_name, bid, target=None, confirm=False,
+                   allow_empty=False):
     """Ripristina un backup. Richiede conferma esplicita.
 
     - target assente o == istanza: ripristino IN LOCO con rollback;
     - target diverso: viene creata una nuova istanza dedicata (mai
-      sovrascrivere un'altra istanza o directory)."""
+      sovrascrivere un'altra istanza o directory);
+    - backup senza file dati: rifiutato salvo allow_empty=true (F-005b)."""
     if not confirm:
         raise RuntimeError("conferma esplicita richiesta (confirm=true)")
     preview = preview_restore(inst_name, bid, target=target)
@@ -349,6 +433,10 @@ def restore_backup(inst_name, bid, target=None, confirm=False):
                            preview["compatibility"]["error"])
     if not preview["integrity"]["ok"]:
         raise RuntimeError("backup non integro: ripristino rifiutato")
+    if not preview["data_files"] and not allow_empty:
+        raise RuntimeError(
+            "backup senza file dati: il ripristino produrrebbe un dataset "
+            "vuoto; confermare esplicitamente con allow_empty=true")
     if target and target != inst_name:
         return _restore_to_new(inst_name, bid, target)
     return _restore_in_place(inst_name, bid)
@@ -450,9 +538,6 @@ def _restore_in_place(inst_name, bid):
             except Exception:
                 pass
             raise RuntimeError(f"ripristino fallito e dati precedenti ripristinati: {e}")
-        finally:
-            if was_active is False:
-                pass
 
 
 def _copy_files(bd, data_dir, names):

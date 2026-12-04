@@ -25,6 +25,9 @@ fi
 MANAGER_PORT="${MANAGER_PORT:-8443}"
 PRM_REPO_URL="${PRM_REPO_URL:-https://codeload.github.com/bitfawkes/Proxmox-Redis-Integration/tar.gz/refs/heads}"
 PRM_BRANCH="${PRM_BRANCH:-main}"
+# F-014: per installazioni standalone si consiglia di fissare un tag
+# verificato (PRM_BRANCH=v1.0.3) e, in ogni caso, il payload scaricato viene
+# validato con il manifest checksum PRIMA di qualsiasi modifica.
 PRM_DRYRUN="${PRM_DRYRUN:-0}"
 
 MODE="${1:-install}"
@@ -48,7 +51,7 @@ rollback() {
         2>/dev/null || true
     # file creati in questa esecuzione (registrati nel journal)
     while read -r f; do
-        if [ -n "$f" ] && [ -f "$f" ] && ! grep -q "$f" "$JOURNAL.keep" 2>/dev/null; then
+        if [ -n "$f" ] && [ -f "$f" ]; then
             rm -f "$f" && info "rollback: rimosso $f"
         fi
     done < "$JOURNAL"

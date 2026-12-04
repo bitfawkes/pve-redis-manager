@@ -1,6 +1,6 @@
 {
   "integration": "pve-redis-integration",
-  "integration_version": "1.0.0",
+  "integration_version": "1.0.3",
   "tested": [
     {
       "pve_manager": "9.3.1",
@@ -11,6 +11,17 @@
       "proxmox_widget_toolkit": "5.2.23",
       "extjs": "7.0",
       "status": "verified"
+    },
+    {
+      "pve_manager": "9.3.1",
+      "pve_manager_build": "4cbab754a7da645d",
+      "debian": "13.8",
+      "arch": "x86_64",
+      "kernel": "7.0.14-8-pve",
+      "proxmox_widget_toolkit": "5.2.23",
+      "extjs": "7.0",
+      "status": "verified",
+      "note": "fase 4 (redazione segreti, boot_test non-root, HMAC proxy)"
     }
   ],
   "support_policy": {

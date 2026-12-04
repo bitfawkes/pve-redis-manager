@@ -46,12 +46,15 @@ if bash tests/test-checksum-regression.sh >/dev/null 2>&1; then ok "regressione 
 echo "=== 3b. test unitari backend (fase 2 + fase 3) ==="
 if python3 tests/test_phase2.py >/dev/null 2>&1; then ok "test fase 2 (auth/ACL/firewall/metriche)"; else ko "test fase 2"; fi
 if python3 tests/test_phase3.py >/dev/null 2>&1; then ok "test fase 3 (default auth/clone/requirepass/store/backup)"; else ko "test fase 3"; fi
+if python3 tests/test_phase4.py >/dev/null 2>&1; then ok "test fase 4 (redact/mask/memory/orfani/AOF/store)"; else ko "test fase 4"; fi
 if python3 tests/test_concurrency.py >/dev/null 2>&1; then ok "concorrenza interprocesso (150 aggiornamenti)"; else ko "concorrenza interprocesso"; fi
 if [ -x /root/pve-redis-manager/venv/bin/python ]; then
     /root/pve-redis-manager/venv/bin/python tests/test_api_routes.py >/dev/null 2>&1 \
         && ok "rotte API (nessuno shadowing wildcard)" || ko "rotte API"
+    /root/pve-redis-manager/venv/bin/python tests/test_phase4_api.py >/dev/null 2>&1 \
+        && ok "API fase 4 (HMAC proxy, boot_test gate)" || ko "API fase 4"
 else
-    echo "  [skip] venv manager non presente (test rotte API)"
+    echo "  [skip] venv manager non presente (test API)"
 fi
 
 echo "=== 4. patch: idempotenza e rifiuto su ancore mancanti ==="

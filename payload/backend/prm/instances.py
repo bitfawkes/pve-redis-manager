@@ -608,6 +608,18 @@ def _delete_locked(st, name, keep_data=False):
             elif p:
                 st.log_event("warning", f"istanza '{name}': directory {key} "
                                         f"personalizzata ({p}) NON rimossa")
+    # F-012: la cronologia (var/history/<istanza>) è rimossa insieme
+    # all'istanza: nessuna history orfana di istanze eliminate
+    hist = os.path.join(paths.HISTORY_DIR, name)
+    if os.path.isdir(hist):
+        shutil.rmtree(hist, ignore_errors=True)
+    # F-012: anche le serie metriche dell'istanza eliminata vengono rimosse
+    # (l'overview è già filtrato, ma il DB non deve accumulare dati orfani)
+    try:
+        from . import metrics as _metrics
+        _metrics.cleanup_instance(name)
+    except Exception:
+        pass
     del st.data["instances"][name]
     st.save()
     st.log_event("warning", f"istanza '{name}' rimossa (keep_data={keep_data})")
@@ -666,6 +678,42 @@ def status(name):
             "unit": _unit_name(name), "info": info}
 
 
+def _unit_memory_limit(name):
+    """MemoryMax dell'unit systemd dell'istanza (byte) o None."""
+    try:
+        r = subprocess.run(
+            ["systemctl", "show", "-p", "MemoryMax", "--value",
+             _unit_name(name)],
+            capture_output=True, text=True, timeout=5)
+        v = r.stdout.strip()
+        if v and v.isdigit():
+            return int(v)
+    except Exception:
+        pass
+    return None
+
+
+def memory_consistency(maxmemory, unit_limit):
+    """F-004: verifica di coerenza tra maxmemory Redis e MemoryMax systemd.
+
+    Redis oltre il limite cgroup viene OOM-killed; serve inoltre margine per
+    fork (RDB/AOF) e overhead (~50%)."""
+    if not maxmemory or maxmemory <= 0:
+        return {"ok": True, "state": "unlimited", "message": None}
+    if not unit_limit:
+        return {"ok": False, "state": "unknown",
+                "message": "MemoryMax dell'unit non rilevabile"}
+    if maxmemory > unit_limit:
+        return {"ok": False, "state": "danger",
+                "message": ("maxmemory Redis supera MemoryMax dell'unit: "
+                            "rischio OOM-kill del processo")}
+    if maxmemory * 1.5 > unit_limit:
+        return {"ok": False, "state": "warning",
+                "message": ("margine ridotto: MemoryMax dovrebbe essere "
+                            "almeno ~1.5x maxmemory (fork/overhead)")}
+    return {"ok": True, "state": "ok", "message": None}
+
+
 def live_info(name):
     inst = get_instance(name)
     pw = _instance_password(inst)
@@ -709,6 +757,12 @@ def live_info(name):
     # CPU in tempo reale del processo (tra due letture di /proc/<pid>/stat)
     cpu = proc_cpu_pct(name)
 
+    # F-004: limite dell'unit systemd e verifica di coerenza memoria
+    unit_mem = _unit_memory_limit(name)
+    # NB: nome locale distinto dalla funzione omonima (evita lo shadowing
+    # e l'UnboundLocalError nel corpo di live_info)
+    mem_check = memory_consistency(int(num("maxmemory")), unit_mem)
+
     # occupazione disco della directory dati dell'istanza
     disk = None
     try:
@@ -730,6 +784,8 @@ def live_info(name):
         "used_memory": int(num("used_memory")),
         "used_memory_peak": int(num("used_memory_peak")),
         "maxmemory": int(num("maxmemory")),
+        "unit_memory_max": unit_mem,
+        "memory_consistency": mem_check,
         "total_connections_received": info.get("total_connections_received"),
         "total_commands_processed": info.get("total_commands_processed"),
         "keyspace_hits": info.get("keyspace_hits"),
@@ -889,3 +945,74 @@ def verify_port_conflicts():
             if name < other and i["port"] == j["port"]:
                 conflicts.append({"a": name, "b": other, "port": i["port"]})
     return conflicts
+
+
+def find_orphans():
+    """F-003: processi redis-server in esecuzione con utente rds-* che NON
+    corrispondono ad alcuna istanza nello store (unità rimossa senza stop,
+    store perso, ecc.). Sola lettura."""
+    st = get_store()
+    known_users = {i.get("system_user")
+                   for i in st.data["instances"].values()}
+    orphans = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = entry
+        cmdline = ""
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read().replace(b"\0", b" ").decode("utf-8",
+                                                                "replace")
+        except OSError:
+            continue
+        if "redis-server" not in cmdline:
+            continue
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+            user = pwd.getpwuid(uid).pw_name
+        except (OSError, KeyError):
+            continue
+        if not user.startswith(paths.INSTANCE_USER_PREFIX):
+            continue
+        if user in known_users:
+            continue
+        cwd = ""
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            pass
+        orphans.append({"pid": int(pid), "user": user, "cmdline": cmdline,
+                        "cwd": cwd})
+    return orphans
+
+
+def cleanup_orphan(pid, confirm=False, remove_user=True):
+    """F-003: termina un processo orfano verificato e rimuove l'eventuale
+    utente rds-* dedicato. Richiede conferma esplicita; MAI usato su utenti
+    o processi appartenenti a istanze registrate nello store."""
+    if not confirm:
+        raise RuntimeError("conferma esplicita richiesta (confirm=true)")
+    orphans = {o["pid"]: o for o in find_orphans()}
+    target = orphans.get(int(pid))
+    if not target:
+        raise RuntimeError(f"nessun orfano verificato con pid {pid}")
+    st = get_store()
+    known_users = {i.get("system_user")
+                   for i in st.data["instances"].values()}
+    if target["user"] in known_users:
+        raise RuntimeError(f"l'utente {target['user']} appartiene a "
+                           f"un'istanza registrata: operazione rifiutata")
+    subprocess.run(["kill", "-TERM", str(pid)], check=False)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if not os.path.isdir(f"/proc/{pid}"):
+            break
+        time.sleep(0.3)
+    else:
+        subprocess.run(["kill", "-KILL", str(pid)], check=False)
+    if remove_user and _user_exists(target["user"]):
+        subprocess.run(["userdel", target["user"]], capture_output=True)
+    get_store().log_event("warning", f"orfano rimosso: pid {pid} "
+                                     f"(utente {target['user']})")
+    return {"removed": True, **target}

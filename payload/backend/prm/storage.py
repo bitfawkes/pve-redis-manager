@@ -55,6 +55,10 @@ class Store:
         paths.ensure_dirs()
         lock_path = self.path + ".lock"
         with open(lock_path, "w") as lf:
+            try:
+                os.fchmod(lf.fileno(), 0o600)  # F-008: mai world-readable
+            except OSError:
+                pass
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
                 return fn()
@@ -87,8 +91,16 @@ class Store:
                                 "store corrotto e .bak non valido: stato iniziale", e)
                     if not isinstance(self.data, dict):
                         self.data = json.loads(json.dumps(DEFAULT_STATE))
+                    # backfill top-level E ANNIDATO (F-009): le nuove chiavi
+                    # di default (es. settings.backup_keep) vengono aggiunte
+                    # anche agli store creati da versioni precedenti
                     for k, v in DEFAULT_STATE.items():
-                        self.data.setdefault(k, v)
+                        if isinstance(v, dict) and isinstance(
+                                self.data.get(k), dict):
+                            for sk, sv in v.items():
+                                self.data[k].setdefault(sk, sv)
+                        else:
+                            self.data.setdefault(k, v)
                 else:
                     self.data = json.loads(json.dumps(DEFAULT_STATE))
                     tmp = self.path + ".tmp"
