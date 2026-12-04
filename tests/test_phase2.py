@@ -8,6 +8,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
+# PRM_HOME isolato: mai toccare lo store reale del workspace/produzione
+os.environ.setdefault("PRM_HOME", tempfile.mkdtemp(prefix="prm-test-home-"))
 sys.path.insert(0, os.path.join(ROOT, "payload", "backend"))
 
 
@@ -83,6 +85,7 @@ class Phase2FixTests(unittest.TestCase):
         rule = {"vmid": 101, "node": "pve", "type": "qemu",
                 "dport": 6399, "dest": "127.0.0.1", "action": "ACCEPT",
                 "proto": "tcp", "comment": "test"}
+        get_none = MagicMock(returncode=0, stdout="[]", stderr="")
         create_ok = MagicMock(returncode=0, stdout="", stderr="")
         get_ok = MagicMock(returncode=0,
                            stdout=json.dumps([{"action": "ACCEPT", "dport": 6399,
@@ -90,9 +93,27 @@ class Phase2FixTests(unittest.TestCase):
                            stderr="")
         with patch.object(workloads, "plan_network_policy", return_value=[rule]), \
              patch.object(workloads.subprocess, "run",
-                          side_effect=[create_ok, get_ok]):
+                          side_effect=[get_none, create_ok, get_ok]):
             out = workloads.apply_network_policy()
         self.assertTrue(out[0]["applied"])
+
+    def test_firewall_apply_dedup_skips_existing_rule(self):
+        # A11: regola equivalente già presente -> nessuna nuova creazione
+        workloads = importlib.import_module("prm.workloads")
+        rule = {"vmid": 101, "node": "pve", "type": "qemu",
+                "dport": 6399, "dest": "127.0.0.1", "action": "ACCEPT",
+                "proto": "tcp", "comment": "test"}
+        get_existing = MagicMock(returncode=0,
+                                 stdout=json.dumps([{"action": "ACCEPT",
+                                                      "dport": 6399,
+                                                      "dest": "127.0.0.1"}]),
+                                 stderr="")
+        with patch.object(workloads, "plan_network_policy", return_value=[rule]), \
+             patch.object(workloads.subprocess, "run",
+                          side_effect=[get_existing]) as run:
+            out = workloads.apply_network_policy()
+        self.assertTrue(out[0]["applied"])
+        self.assertEqual(run.call_count, 1)  # solo la GET: nessun duplicato
 
     def test_firewall_apply_does_not_claim_success_on_failure(self):
         workloads = importlib.import_module("prm.workloads")

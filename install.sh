@@ -82,8 +82,9 @@ fi
 # --- checksum del payload ----------------------------------------------------
 verify_payload() {
     info "verifica checksum del payload"
-    ( cd "$REPO_ROOT" && sha256sum -c manifest/checksums.sha256 \
-        --ignore-missing ) >/dev/null
+    # senza --ignore-missing: il manifest DEVE corrispondere esattamente al
+    # payload (nessun riferimento a file assenti, nessun file non protetto)
+    ( cd "$REPO_ROOT" && sha256sum -c manifest/checksums.sha256 ) >/dev/null
 }
 
 # --- piano dei passi ---------------------------------------------------------

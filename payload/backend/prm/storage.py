@@ -1,12 +1,24 @@
 """Store persistente del manager: stato istanze, profili, workload, utenti.
 
 File JSON atomico con lock, permessi 0600 (contiene hash credenziali ACL).
+
+Garanzie:
+- scrittura atomica: file temporaneo nello stesso filesystem, flush + fsync,
+  rename atomico;
+- lock fcntl per ogni operazione di persistenza (sicuro tra processi);
+- copia di backup .bak mantenuta prima di ogni replace;
+- recupero da file corrotto: .bak prima, poi stato iniziale (il file
+  corrotto viene conservato come .corrupt-<ts> per diagnosi);
+- reload() esplicito per il modello cross-process (il lock di mutazione in
+  prm.lock protegge il ciclo leggi-modifica-scrivi).
 """
 import fcntl
 import json
 import os
+import shutil
 import tempfile
 import threading
+import time
 
 from . import paths
 
@@ -24,6 +36,7 @@ DEFAULT_STATE = {
         "pve_host": "127.0.0.1",
         "pve_port": 8006,
         "history_keep": 50,
+        "backup_keep": 7,
     },
     "changes": {},        # id -> staged change
     "logs": [],           # ultimi eventi
@@ -54,8 +67,26 @@ class Store:
         def _do():
             with _LOCK:
                 if os.path.isfile(self.path):
-                    with open(self.path) as f:
-                        self.data = json.load(f)
+                    try:
+                        with open(self.path) as f:
+                            self.data = json.load(f)
+                    except (json.JSONDecodeError, OSError) as e:
+                        # recupero: prima la copia .bak, poi stato iniziale
+                        bak = self.path + ".bak"
+                        if os.path.isfile(bak):
+                            try:
+                                with open(bak) as f:
+                                    self.data = json.load(f)
+                                self._note_recovery(
+                                    "store corrotto, recuperato da .bak", e)
+                            except Exception:
+                                self.data = None
+                        if self.data is None:
+                            self.data = json.loads(json.dumps(DEFAULT_STATE))
+                            self._note_recovery(
+                                "store corrotto e .bak non valido: stato iniziale", e)
+                    if not isinstance(self.data, dict):
+                        self.data = json.loads(json.dumps(DEFAULT_STATE))
                     for k, v in DEFAULT_STATE.items():
                         self.data.setdefault(k, v)
                 else:
@@ -69,6 +100,28 @@ class Store:
                     os.chmod(self.path, 0o600)
         self._locked(_do)
 
+    def _note_recovery(self, msg, exc):
+        """Conserva il file corrotto e registra l'evento senza ricorsione."""
+        try:
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            shutil.move(self.path, f"{self.path}.corrupt-{ts}")
+        except Exception:
+            pass
+        self.data.setdefault("logs", []).append({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "level": "error",
+            "message": msg,
+            "detail": str(exc),
+        })
+
+    def reload(self):
+        """Ricaricamento dallo stato reale su disco (modello cross-process).
+
+        Da usare all'inizio di ogni operazione di mutazione, dentro il lock
+        di mutazione (prm.lock.locked_store)."""
+        self.load()
+        return self
+
     def save(self):
         paths.ensure_dirs()
 
@@ -81,6 +134,18 @@ class Store:
                     os.fsync(f.fileno())
                 os.replace(tmp, self.path)
                 os.chmod(self.path, 0o600)
+                # il .bak rispecchia SEMPRE l'ultimo stato valido scritto:
+                # copia post-replace, così un file principale corrotto
+                # recupera l'ultima versione integra (e non quella più vecchia)
+                try:
+                    with open(self.path) as src, \
+                            open(self.path + ".bak", "w") as dst:
+                        dst.write(src.read())
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    os.chmod(self.path + ".bak", 0o600)
+                except OSError:
+                    pass
         self._locked(_do)
 
     def log_event(self, level, message, **extra):

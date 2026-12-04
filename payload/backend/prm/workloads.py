@@ -9,6 +9,7 @@ import subprocess
 
 from . import acl as aclmod
 from . import instances
+from . import lock
 from .storage import get_store
 
 PVESH = "/usr/bin/pvesh"
@@ -88,7 +89,11 @@ def set_workload(vmid, spec):
     in chiaro; la password in chiaro esiste solo per la durata della chiamata.
     """
     vmid = str(vmid)
-    st = get_store()
+    with lock.locked_store() as st:
+        return _set_workload(st, vmid, spec)
+
+
+def _set_workload(st, vmid, spec):
     bindings = st.data.setdefault("workloads", {})
     cur = bindings.get(vmid, {})
     inst_name = spec.get("instance") or cur.get("instance")
@@ -156,57 +161,59 @@ def set_workload(vmid, spec):
 
 def unset_workload(vmid):
     vmid = str(vmid)
-    st = get_store()
-    bindings = st.data.get("workloads", {})
-    if vmid not in bindings:
-        raise RuntimeError(f"nessun binding per VM/CT {vmid}")
-    b = bindings[vmid]
-    inst_record = st.data["instances"].get(b["instance"])
-    old_acl_users = copy.deepcopy(inst_record.get("acl_users", [])) if inst_record else []
-    try:
-        aclmod.delete_user(b["instance"], b["username"])
-        aclmod.apply_acl(b["instance"])
-    except Exception as e:
-        if inst_record is not None:
-            inst_record["acl_users"] = old_acl_users
-            st.save()
-            try:
-                aclmod.write_acl_file(b["instance"])
-                aclmod.apply_acl(b["instance"])
-            except Exception:
-                pass
-        raise RuntimeError(f"binding mantenuto: revoca ACL fallita: {e}")
-    bindings.pop(vmid)
-    st.save()
-    st.log_event("warning", f"workload {vmid} scollegato da '{b['instance']}'")
-    return True
+    with lock.locked_store() as st:
+        bindings = st.data.get("workloads", {})
+        if vmid not in bindings:
+            raise RuntimeError(f"nessun binding per VM/CT {vmid}")
+        b = bindings[vmid]
+        inst_record = st.data["instances"].get(b["instance"])
+        old_acl_users = copy.deepcopy(inst_record.get("acl_users", [])) if inst_record else []
+        try:
+            aclmod.delete_user(b["instance"], b["username"])
+            aclmod.apply_acl(b["instance"])
+        except Exception as e:
+            if inst_record is not None:
+                inst_record["acl_users"] = old_acl_users
+                st.save()
+                try:
+                    aclmod.write_acl_file(b["instance"])
+                    aclmod.apply_acl(b["instance"])
+                except Exception:
+                    pass
+            raise RuntimeError(f"binding mantenuto: revoca ACL fallita: {e}")
+        bindings.pop(vmid)
+        st.save()
+        st.log_event("warning", f"workload {vmid} scollegato da '{b['instance']}'")
+        return True
 
 
 def regenerate_workload_acls():
     """Rigenera gli ACL di tutte le istanze dai binding workload correnti."""
-    st = get_store()
-    bindings = st.data.get("workloads", {})
-    per_instance = {}
-    for vmid, b in bindings.items():
-        per_instance.setdefault(b["instance"], []).append(b)
-    results = []
-    for inst_name, binds in sorted(per_instance.items()):
-        inst = instances.get_instance(inst_name)
-        users = list(st.data["instances"][inst_name].get("acl_users", []))
-        managed = {b["username"] for b in binds}
-        users = [u for u in users if u["name"] not in managed]
-        for b in binds:
-            users.append({"name": b["username"], "on": True,
-                          "password": _normalize_password(b.get("password")),
-                          "keys": b["keys"],
-                          "channels": b["channels"], "commands": b["commands"],
-                          "comment": f"workload {b['vmid']}"})
-        inst["acl_users"] = users
-        st.save()
-        aclmod.write_acl_file(inst_name)
-        res = aclmod.apply_acl(inst_name)
-        results.append({"instance": inst_name, **res})
-    return results
+    with lock.locked_store() as st:
+        bindings = st.data.get("workloads", {})
+        per_instance = {}
+        for vmid, b in bindings.items():
+            per_instance.setdefault(b["instance"], []).append(b)
+        results = []
+        for inst_name, binds in sorted(per_instance.items()):
+            inst = st.data["instances"].get(inst_name)
+            if not inst:
+                continue
+            users = list(inst.get("acl_users", []))
+            managed = {b["username"] for b in binds}
+            users = [u for u in users if u["name"] not in managed]
+            for b in binds:
+                users.append({"name": b["username"], "on": True,
+                              "password": _normalize_password(b.get("password")),
+                              "keys": b["keys"],
+                              "channels": b["channels"], "commands": b["commands"],
+                              "comment": f"workload {b['vmid']}"})
+            inst["acl_users"] = users
+            st.save()
+            aclmod.write_acl_file(inst_name)
+            res = aclmod.apply_acl(inst_name)
+            results.append({"instance": inst_name, **res})
+        return results
 
 
 def plan_network_policy():
@@ -231,14 +238,44 @@ def plan_network_policy():
     return out
 
 
+def _rule_equivalent(x, rule):
+    """Confronto semantico tra una regola firewall PVE e la regola pianificata.
+
+    'proto' assente nella risposta PVE è tollerato (equivalenza wildcard):
+    la regola pianificata è comunque TCP verso la porta/destinazione date."""
+    x_proto = str(x.get("proto", "")).lower()
+    return (str(x.get("dport")) == str(rule["dport"])
+            and str(x.get("dest", "")).strip() == str(rule["dest"]).strip()
+            and str(x.get("action", "")).upper() == "ACCEPT"
+            and x_proto in ("", "tcp"))
+
+
 def apply_network_policy():
-    """Scrive le regole firewall PVE pianificate (con destinazione esplicita)."""
+    """Scrive le regole firewall PVE pianificate (con destinazione esplicita).
+
+    A11: idempotente — se una regola equivalente esiste già, viene marcata
+    applicata senza crearne una copia (nessun duplicato). Se una regola
+    creata non risulta verificabile, viene rimossa (rollback best-effort)."""
     rules = plan_network_policy()
     failures = []
     for rule in rules:
-        r = subprocess.run([PVESH, "create",
-                            f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
-                            "/firewall/rules",
+        rule_path = (f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
+                     "/firewall/rules")
+        # 1. elenco regole esistenti
+        check = subprocess.run([PVESH, "get", rule_path,
+                                "--output-format", "json"],
+                               capture_output=True, text=True)
+        try:
+            existing = json.loads(check.stdout) if check.returncode == 0 else []
+        except Exception:
+            existing = []
+        if any(_rule_equivalent(x, rule) for x in existing
+               if isinstance(x, dict)):
+            # già presente: nessun duplicato
+            rule["applied"] = True
+            continue
+        # 2. creazione
+        r = subprocess.run([PVESH, "create", rule_path,
                             "--action", "ACCEPT", "--proto", "tcp",
                             "--dport", str(rule["dport"]),
                             "--dest", rule["dest"],
@@ -249,29 +286,31 @@ def apply_network_policy():
             rule["error"] = r.stderr.strip() or r.stdout.strip() or "pvesh create fallito"
             failures.append(rule)
             continue
-        check = subprocess.run([PVESH, "get",
-                                f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
-                                "/firewall/rules",
+        # 3. verifica della regola appena creata
+        check = subprocess.run([PVESH, "get", rule_path,
                                 "--output-format", "json"],
                                capture_output=True, text=True)
-        if check.returncode != 0:
-            rule["applied"] = False
-            rule["error"] = "regola creata ma verifica non disponibile"
-            failures.append(rule)
-            continue
         try:
-            existing = json.loads(check.stdout)
+            after = json.loads(check.stdout) if check.returncode == 0 else []
         except Exception:
-            existing = []
-        found = any(
-            str(x.get("dport")) == str(rule["dport"])
-            and str(x.get("dest", "")) == str(rule["dest"])
-            and str(x.get("action", "")).upper() == "ACCEPT"
-            for x in existing if isinstance(x, dict)
-        )
-        rule["applied"] = found
-        if not found:
+            after = []
+        matches = [x for x in after if isinstance(x, dict)
+                   and _rule_equivalent(x, rule)]
+        rule["applied"] = bool(matches)
+        if not rule["applied"]:
             rule["error"] = "regola non trovata dopo la creazione"
+            # rollback: rimuove la regola appena creata (best-effort)
+            try:
+                for x in matches or [c for c in after if isinstance(c, dict)
+                                     and str(c.get("comment", "")) == rule["comment"]
+                                     and str(c.get("action", "")).upper() == "ACCEPT"
+                                     and str(c.get("dport")) == str(rule["dport"])]:
+                    if x.get("pos") is not None:
+                        subprocess.run([PVESH, "delete",
+                                        f"{rule_path}/{x['pos']}"],
+                                       capture_output=True, text=True)
+            except Exception:
+                pass
             failures.append(rule)
     if failures:
         raise RuntimeError("applicazione firewall parziale o fallita: " +

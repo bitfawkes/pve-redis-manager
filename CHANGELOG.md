@@ -2,6 +2,25 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.0.1] - 2026-12-05
+
+Fase 3 — fix definitivi P0/P1 (audit 2026-12-04 e 2026-12-05):
+
+- Sicurezza: `user default` mai `nopass` (autenticazione obbligatoria con
+  requirepass coerente, migrazione `auth/migrate` per istanze esistenti).
+- `requirepass` a caldo e rollback con password attiva (mai quella su
+  disco); ACL default sempre allineato.
+- Clonazione transazionale con identità indipendenti: ACL riscritti,
+  credenziali rigenerate, rollback pulito su errore.
+- Backup/restore dedicato RDB/AOF/config/ACL con verifica integrità,
+  retenzione, preview e conferma esplicita (API, CLI e GUI).
+- Store JSON: lock di mutazione interprocesso (flock), reload
+  cross-process, recupero da file corrotto via .bak, scritture atomiche.
+- Fix porte (stesso valore ammesso), versione ricalcolata al cambio
+  binario, dedupe regole firewall, profilo cache `save ""`, filtro
+  `only_active` sui default, retention `history_keep`/`backup_keep`.
+- Manifest checksum rigenerato con verifica esatta a 4 classi di errore.
+
 ## [1.0.0] - 2026-12-04
 
 Prima release pubblica. Distribuisce fedelmente l'implementazione

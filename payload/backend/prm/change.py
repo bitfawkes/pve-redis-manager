@@ -13,6 +13,7 @@ import uuid
 
 from . import caps as capslib
 from . import instances
+from . import lock
 from . import paths
 from . import validate
 from .diff import structured_diff, unified_diff
@@ -30,6 +31,11 @@ def _seq():
 
 def stage_config(instance_name, payload, actor="admin", comment=""):
     """Prepara una modifica: calcola diff, validazione e impatto. Non applica nulla."""
+    with lock.locked_store():
+        return _stage_config(instance_name, payload, actor=actor, comment=comment)
+
+
+def _stage_config(instance_name, payload, actor="admin", comment=""):
     inst = instances.get_instance(instance_name)
     st = get_store()
     with open(inst["conf_path"]) as f:
@@ -50,6 +56,12 @@ def stage_config(instance_name, payload, actor="admin", comment=""):
 
     old_conf = RedisConf(text=old_text)
     new_conf = RedisConf(text=new_text)
+
+    # P0: requirepass obbligatorio — una modifica non può rimuovere
+    # l'autenticazione amministrativa dell'istanza
+    if not new_conf.get("requirepass"):
+        raise RuntimeError("requirepass obbligatorio: la modifica lo rimuoverebbe "
+                           "lasciando l'istanza senza autenticazione amministrativa")
 
     caps = capslib.capabilities_for(inst["version"])
     result = validate.validate_conf(new_text, version=inst["version"],
@@ -116,8 +128,48 @@ def _trim_changes():
         st.data["changes"] = {k: ch[k] for k in keep}
 
 
+def _trim_history(instance_name=None):
+    """A12: applica history_keep anche alle directory di backup su disco.
+
+    history_keep (default 50) limita i backup 'backup-<cid>' conservati per
+    istanza in var/history: oltre la soglia i più vecchi vengono rimossi."""
+    st = get_store()
+    try:
+        keep = int(st.data.get("settings", {}).get("history_keep", 50))
+    except (TypeError, ValueError):
+        keep = 50
+    if keep < 1:
+        keep = 1
+    base = os.path.join(paths.HISTORY_DIR, instance_name)
+    if not os.path.isdir(base):
+        return
+    entries = sorted(
+        (os.path.join(base, e) for e in os.listdir(base)),
+        key=os.path.getmtime, reverse=True)
+    for old in entries[keep:]:
+        try:
+            shutil.rmtree(old, ignore_errors=True)
+            st.data.setdefault("logs", []).append({
+                "ts": _now(), "level": "info",
+                "message": f"retention history: rimosso {old} (history_keep={keep})",
+            })
+        except OSError:
+            pass
+    del st.data["logs"][:-500]
+    st.save()
+
+
 def apply_change(cid, allow_restart=False, actor="admin"):
-    """Applica una modifica in staging con verifica e rollback automatico."""
+    """Applica una modifica in staging con verifica e rollback automatico.
+
+    A04: la password ATTIVA viene catturata PRIMA della scrittura del disco:
+    l'applicazione a caldo autentica con la password vecchia e applica
+    requirepass per ultima; l'ACL default viene mantenuto coerente."""
+    with lock.locked_store():
+        return _apply_change(cid, allow_restart=allow_restart, actor=actor)
+
+
+def _apply_change(cid, allow_restart=False, actor="admin"):
     change = get_change(cid)
     if change["status"] != "staged":
         raise RuntimeError(f"modifica '{cid}' non applicabile (stato: {change['status']})")
@@ -134,6 +186,14 @@ def apply_change(cid, allow_restart=False, actor="admin"):
             f"({len(impact['restart'])} direttive non applicabili a caldo). "
             f"Confermare esplicitamente con allow_restart=true.")
 
+    # password ATTIVA (prima di toccare il disco) — A04
+    old_active_pw = None
+    if running:
+        try:
+            old_active_pw = instances.live_config(change["instance"]).get("requirepass")
+        except Exception:
+            old_active_pw = None
+
     # backup configurazione corrente su disco (history)
     backup_dir = os.path.join(paths.HISTORY_DIR, change["instance"],
                               "backup-" + change["id"])
@@ -149,11 +209,13 @@ def apply_change(cid, allow_restart=False, actor="admin"):
         # 1. scrive la nuova configurazione su disco
         with open(inst["conf_path"], "w") as f:
             f.write(change["new_text"])
+        _sync_default_acl(inst, change["new_text"])
 
         # 2. applicazione a caldo delle direttive modificabili
         if running:
             hot_applied, hot_failed = _hot_apply(inst, change["old_text"],
-                                                 change["new_text"])
+                                                 change["new_text"],
+                                                 old_password=old_active_pw)
             if hot_failed:
                 raise RuntimeError("applicazione a caldo parziale: " +
                                    "; ".join(hot_failed))
@@ -188,11 +250,13 @@ def apply_change(cid, allow_restart=False, actor="admin"):
         get_store().save()
         get_store().log_event("info", f"istanza '{change['instance']}': modifica "
                                       f"{cid} applicata (restart={restart_done})")
+        _trim_history(change["instance"])
         return change
 
     except Exception as e:
         # rollback automatico della configurazione su disco
         shutil.copy2(os.path.join(backup_dir, "redis.conf"), inst["conf_path"])
+        _sync_default_acl(inst, change["old_text"])
         if running:
             try:
                 subprocess.run(["systemctl", "restart",
@@ -210,16 +274,32 @@ def apply_change(cid, allow_restart=False, actor="admin"):
 
 
 def rollback_change(cid, allow_restart=True, actor="admin"):
-    """Ripristina la configurazione precedente di una modifica applicata."""
+    """Ripristina la configurazione precedente di una modifica applicata.
+
+    A04: anche qui la password ATTIVA viene catturata prima di scrivere il
+    disco, così requirepass può tornare al valore precedente a caldo."""
+    with lock.locked_store():
+        return _rollback_change(cid, allow_restart=allow_restart, actor=actor)
+
+
+def _rollback_change(cid, allow_restart=True, actor="admin"):
     change = get_change(cid)
     if change["status"] not in ("applied", "failed"):
         raise RuntimeError(f"modifica '{cid}' non applicata: rollback non disponibile")
     inst = instances.get_instance(change["instance"])
     running = instances.status(change["instance"]).get("active") == "active"
+    active_pw = None
+    if running:
+        try:
+            active_pw = instances.live_config(change["instance"]).get("requirepass")
+        except Exception:
+            active_pw = None
     with open(inst["conf_path"], "w") as f:
         f.write(change["old_text"])
+    _sync_default_acl(inst, change["old_text"])
     if running:
-        applied, failed = _hot_apply(inst, change["new_text"], change["old_text"])
+        applied, failed = _hot_apply(inst, change["new_text"], change["old_text"],
+                                     old_password=active_pw)
         if failed or _needs_restart(inst, change["old_text"]):
             subprocess.run(["systemctl", "restart",
                             instances._unit_name(change["instance"])],
@@ -236,20 +316,44 @@ def rollback_change(cid, allow_restart=True, actor="admin"):
     return change
 
 
-def _hot_apply(inst, old_text, new_text):
-    """Applica a caldo le direttive cambiate (CONFIG SET). requirepass per ultima."""
+def _sync_default_acl(inst, conf_text):
+    """Mantiene l'utente default ACL coerente con requirepass (disco + store).
+
+    Il file users.acl viene riscritto con l'hash della (nuova) password:
+    requirepass e ACL non possono divergere (A04 / compatibilità ACL)."""
+    from . import acl as aclmod
+    conf = RedisConf(text=conf_text)
+    pw = conf.get("requirepass")
+    if not pw:
+        raise RuntimeError("requirepass obbligatorio: la modifica lo rimuoverebbe "
+                           "lasciando l'istanza senza autenticazione amministrativa")
+    st = get_store()
+    st.data["instances"][inst["name"]]["default_password_hash"] = aclmod.acl_hash(pw)
+    st.save()
+    aclmod.write_acl_file(inst["name"])
+
+
+def _hot_apply(inst, old_text, new_text, old_password=None):
+    """Applica a caldo le direttive cambiate (CONFIG SET). requirepass per ultima.
+
+    A04: old_password è la password ATTIVA prima della modifica (mai quella
+    già scritta su disco). Dopo requirepass, l'ACL default viene riscritto e
+    ricaricato con la nuova password, così disco/attivo/ACL restano coerenti."""
+    from . import acl as aclmod
     old_conf, new_conf = RedisConf(text=old_text), RedisConf(text=new_text)
     caps = capslib.capabilities_for(inst["version"])
     known = set(caps["directives"].keys()) if caps else set()
-    pw = instances._instance_password(inst)
+    if old_password is None:
+        old_password = instances._instance_password(inst)
+    pw = old_password or None
     applied, failed = [], []
 
-    def cli_set(name, value):
+    def cli_set(name, value, password=None):
         cmd = ["redis-cli", "-p", str(inst["port"])]
         cmd += ["CONFIG", "SET", name, value]
         env = dict(os.environ)
-        if pw:
-            env["REDISCLI_AUTH"] = pw
+        if password:
+            env["REDISCLI_AUTH"] = password
         r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
         ok = r.returncode == 0 and (r.stdout or "").strip() == "OK"
         return ok, (r.stderr + r.stdout).strip()
@@ -267,15 +371,37 @@ def _hot_apply(inst, old_text, new_text):
         meta = caps["directives"][name]
         if not meta.get("hot") or name in validate.RESTART_RECOMMENDED:
             continue
+        if name == "requirepass":
+            continue  # gestita separatamente (cambia l'autenticazione)
         pairs.append((name, str(new_v)))
-    # requirepass per ultima (cambia l'autenticazione della connessione)
-    pairs.sort(key=lambda p: p[0] == "requirepass")
     for name, value in pairs:
-        ok, err = cli_set(name, value)
+        ok, err = cli_set(name, value, password=pw)
         if ok:
             applied.append({"name": name, "value": value})
         else:
             failed.append(f"{name}={value}: {err}")
+
+    # requirepass: si applica con la password ATTIVA, poi si riallinea l'ACL
+    old_pw = old_conf.get("requirepass")
+    new_pw = new_conf.get("requirepass")
+    if old_pw != new_pw and new_pw:
+        # valore speciale: disabilitare snapshot usa "" (A05)
+        ok, err = cli_set("requirepass", str(new_pw), password=pw)
+        if ok:
+            applied.append({"name": "requirepass", "value": "***"})
+            # disco+store già sincronizzati da _sync_default_acl; qui si
+            # ricarica l'ACL con la NUOVA password
+            aclmod.write_acl_file(inst["name"])
+            cmd = ["redis-cli", "-p", str(inst["port"]), "ACL", "LOAD"]
+            env = dict(os.environ)
+            env["REDISCLI_AUTH"] = str(new_pw)
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                               timeout=10)
+            if r.returncode != 0:
+                failed.append(f"requirepass (ACL LOAD): "
+                              f"{r.stderr.strip() or r.stdout.strip()}")
+        else:
+            failed.append(f"requirepass={err}")
     return applied, failed
 
 

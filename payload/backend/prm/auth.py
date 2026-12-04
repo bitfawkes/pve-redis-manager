@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from . import lock
 from . import paths
 from .storage import get_store
 
@@ -84,31 +85,31 @@ def verify_password(password, stored):
 
 
 def add_local_user(username, password, role="admin"):
-    st = get_store()
-    if username in st.data["users"]:
-        raise RuntimeError(f"utente '{username}' già esistente")
-    st.data["users"][username] = {
-        "password_hash": hash_password(password), "role": role,
-        "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    st.save()
-    st.log_event("warning", f"utente locale '{username}' creato (ruolo {role})")
-    return {"username": username, "role": role}
+    with lock.locked_store() as st:
+        if username in st.data["users"]:
+            raise RuntimeError(f"utente '{username}' già esistente")
+        st.data["users"][username] = {
+            "password_hash": hash_password(password), "role": role,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        st.save()
+        st.log_event("warning", f"utente locale '{username}' creato (ruolo {role})")
+        return {"username": username, "role": role}
 
 
 def remove_local_user(username):
-    st = get_store()
-    if username not in st.data["users"]:
-        raise RuntimeError(f"utente '{username}' non trovato")
-    del st.data["users"][username]
-    st.save()
+    with lock.locked_store() as st:
+        if username not in st.data["users"]:
+            raise RuntimeError(f"utente '{username}' non trovato")
+        del st.data["users"][username]
+        st.save()
 
 
 def set_local_password(username, password):
-    st = get_store()
-    if username not in st.data["users"]:
-        raise RuntimeError(f"utente '{username}' non trovato")
-    st.data["users"][username]["password_hash"] = hash_password(password)
-    st.save()
+    with lock.locked_store() as st:
+        if username not in st.data["users"]:
+            raise RuntimeError(f"utente '{username}' non trovato")
+        st.data["users"][username]["password_hash"] = hash_password(password)
+        st.save()
 
 
 def list_local_users():
@@ -159,6 +160,11 @@ def verify_pve_token(token, settings=None):
                 perms = data.get("data")
                 if not isinstance(perms, dict):
                     return None
+                # Modello PVE nativo: il ruolo è derivato SOLO dai permessi
+                # reali sul percorso radice '/'. Il proxy PVE (PVE::API2::Redis)
+                # impone esattamente Sys.Modify/Sys.Audit su '/': un utente con
+                # permessi solo su altri percorsi non deve ottenere privilegi
+                # diretti sul manager (coerenza API/proxy, NEW-013).
                 root_perms = perms.get("/", {})
                 is_audit = root_perms.get("Sys.Audit") == 1
                 is_modify = root_perms.get("Sys.Modify") == 1

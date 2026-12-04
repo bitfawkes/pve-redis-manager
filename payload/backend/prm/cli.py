@@ -60,6 +60,8 @@ def cmd_instance(args):
             _out(I.clone_instance(args.name, args.new_name, copy_data=args.copy_data))
         elif args.action in ("start", "stop", "restart", "enable", "disable"):
             _out(I.control(args.name, args.action))
+        elif args.action == "auth-migrate":
+            _out(I.ensure_instance_auth(args.name))
         elif args.action == "status":
             _out(I.status(args.name))
         elif args.action == "logs":
@@ -143,6 +145,28 @@ def cmd_workload(args):
         _out({"error": str(e)})
 
 
+def cmd_backup(args):
+    from . import backup as B
+    try:
+        if args.action == "list":
+            _out(B.list_backups(args.instance))
+        elif args.action == "create":
+            _out(B.create_backup(args.instance, mode=args.mode,
+                                 comment=args.comment or ""))
+        elif args.action == "verify":
+            _out(B.verify_backup(args.instance, args.backup))
+        elif args.action == "preview":
+            _out(B.preview_restore(args.instance, args.backup,
+                                   target=args.target))
+        elif args.action == "restore":
+            _out(B.restore_backup(args.instance, args.backup,
+                                  target=args.target, confirm=args.confirm))
+        elif args.action == "delete":
+            _out(B.delete_backup(args.instance, args.backup))
+    except Exception as e:
+        _out({"error": str(e)})
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="prm", description="pve-redis-manager")
     sub = p.add_subparsers(dest="cmd")
@@ -157,7 +181,8 @@ def build_parser():
     ip = sub.add_parser("instance")
     ip.add_argument("action", choices=["list", "create", "delete", "clone",
                                        "start", "stop", "restart", "enable",
-                                       "disable", "status", "logs", "show"])
+                                       "disable", "status", "logs", "show",
+                                       "auth-migrate"])
     ip.add_argument("name", nargs="?")
     ip.add_argument("--port", type=int)
     ip.add_argument("--bind")
@@ -204,6 +229,17 @@ def build_parser():
     sp2.add_argument("--host", default="127.0.0.1")
     sp2.add_argument("--port", type=int, default=8383)
     sp2.set_defaults(fn=cmd_serve)
+
+    bp = sub.add_parser("backup")
+    bp.add_argument("action", choices=["list", "create", "verify", "preview",
+                                       "restore", "delete"])
+    bp.add_argument("instance", nargs="?")
+    bp.add_argument("--backup", dest="backup")
+    bp.add_argument("--mode", default="full", choices=["full", "rdb", "aof"])
+    bp.add_argument("--comment")
+    bp.add_argument("--target")
+    bp.add_argument("--confirm", action="store_true")
+    bp.set_defaults(fn=cmd_backup)
     return p
 
 

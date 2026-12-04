@@ -15,10 +15,12 @@ from pydantic import BaseModel
 
 from . import acl as aclmod
 from . import auth as authmod
+from . import backup as backupmod
 from . import caps as capslib
 from . import change as changemod
 from . import directives as D
 from . import instances as instmod
+from . import lock
 from . import metrics as metricsmod
 from . import paths
 from . import profiles as profmod
@@ -34,7 +36,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="pve-redis-manager", version="1.0.0",
+app = FastAPI(title="pve-redis-manager", version="1.0.1",
               description="Gestione nativa istanze Redis su Proxmox VE",
               docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=lifespan)
@@ -147,8 +149,23 @@ def config_view(name):
     if active:
         active_conf = RedisConf(text="\n".join(
             f"{k} {v}" for k, v in active.items()))
+        # A07: 'only_active' include SOLO direttive il cui valore attivo
+        # differisce dal default della versione (un valore di default
+        # presente solo a runtime NON è drift); le direttive sconosciute
+        # restano segnalate perché non catalogabili.
+        only_active = []
+        for k in active:
+            if disk_conf.has(k):
+                continue
+            meta = caps["directives"].get(k) if caps else None
+            if meta is None:
+                only_active.append(k)
+                continue
+            default = meta.get("default")
+            if normalize_redis_value(k, active[k]) != normalize_redis_value(k, default):
+                only_active.append(k)
         comparison["active_vs_disk"] = {
-            "only_active": [k for k in active if not disk_conf.has(k)],
+            "only_active": only_active,
             "different": [{"name": k, "active": v, "disk": disk_conf.get(k),
                             "normalized_active": normalize_redis_value(k, v),
                             "normalized_disk": normalize_redis_value(k, disk_conf.get(k))}
@@ -270,7 +287,7 @@ def system_info(p=Depends(require_auth)):
     binaries = capslib.find_binaries()
     reports = capslib.list_reports()
     return {
-        "manager_version": "1.0.0",
+        "manager_version": _manager_version(),
         "node": platform.node(),
         "python": platform.python_version(),
         "pve": _pve_version(),
@@ -292,6 +309,15 @@ def _pve_version():
         return json.loads(r.stdout)
     except Exception:
         return None
+
+
+def _manager_version():
+    p = os.path.join(paths.PRM_HOME, "VERSION")
+    try:
+        with open(p) as f:
+            return f.read().strip() or "1.0.0"
+    except OSError:
+        return "1.0.0"
 
 
 @app.get("/api/v1/capabilities")
@@ -424,6 +450,17 @@ def instance_clone(name: str, body: dict, p=Depends(require_admin)):
     try:
         return instmod.clone_instance(name, body.get("new_name", ""),
                                       copy_data=bool(body.get("copy_data")))
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.post("/api/v1/instances/{name}/auth/migrate")
+def instance_auth_migrate(name: str, body: dict | None = None,
+                          p=Depends(require_admin)):
+    """P0: applica autenticazione obbligatoria (default mai nopass)."""
+    try:
+        return instmod.ensure_instance_auth(name,
+                                            new_password=(body or {}).get("password"))
     except RuntimeError as e:
         return err(e)
 
@@ -752,15 +789,15 @@ def change_rollback(cid: str, p=Depends(require_admin)):
 
 @app.delete("/api/v1/changes/{cid}")
 def change_drop(cid: str, p=Depends(require_admin)):
-    st = get_store()
-    ch = st.data.get("changes", {}).get(cid)
-    if not ch:
-        return err(RuntimeError("modifica non trovata"), 404)
-    if ch["status"] != "staged":
-        return err(RuntimeError("solo le modifiche in staging possono essere eliminate"))
-    del st.data["changes"][cid]
-    st.save()
-    return {"ok": True}
+    with lock.locked_store() as st:
+        ch = st.data.get("changes", {}).get(cid)
+        if not ch:
+            return err(RuntimeError("modifica non trovata"), 404)
+        if ch["status"] != "staged":
+            return err(RuntimeError("solo le modifiche in staging possono essere eliminate"))
+        del st.data["changes"][cid]
+        st.save()
+        return {"ok": True}
 
 
 @app.get("/api/v1/history")
@@ -800,6 +837,70 @@ def history_restore(instance: str, entry: str, body: dict | None = None,
 
 
 # ---------------------------------------------------------------------------
+# Backup e restore dedicati Redis (RDB/AOF/config/ACL)
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/instances/{name}/backups")
+def backups_list(name: str, p=Depends(require_auth)):
+    try:
+        instmod.get_instance(name)
+        return backupmod.list_backups(name)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.post("/api/v1/instances/{name}/backups")
+def backup_create(name: str, body: dict | None = None,
+                  p=Depends(require_admin)):
+    try:
+        return backupmod.create_backup(name,
+                                       mode=(body or {}).get("mode", "full"),
+                                       comment=(body or {}).get("comment", ""))
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.get("/api/v1/instances/{name}/backups/{bid}")
+def backup_get(name: str, bid: str, p=Depends(require_auth)):
+    try:
+        _check_ident(name, bid)
+        return backupmod.verify_backup(name, bid)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.get("/api/v1/instances/{name}/backups/{bid}/preview")
+def backup_preview(name: str, bid: str, target: str | None = None,
+                   p=Depends(require_auth)):
+    try:
+        _check_ident(name, bid)
+        return backupmod.preview_restore(name, bid, target=target)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.post("/api/v1/instances/{name}/backups/{bid}/restore")
+def backup_restore(name: str, bid: str, body: dict | None = None,
+                   p=Depends(require_admin)):
+    """Ripristino controllato: richiede conferma esplicita (confirm=true)."""
+    try:
+        _check_ident(name, bid)
+        return backupmod.restore_backup(name, bid,
+                                        target=(body or {}).get("target"),
+                                        confirm=bool((body or {}).get("confirm")))
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.delete("/api/v1/instances/{name}/backups/{bid}")
+def backup_delete(name: str, bid: str, p=Depends(require_admin)):
+    try:
+        _check_ident(name, bid)
+        return backupmod.delete_backup(name, bid)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+# ---------------------------------------------------------------------------
 # Impostazioni / eventi
 # ---------------------------------------------------------------------------
 @app.get("/api/v1/settings")
@@ -815,14 +916,21 @@ def settings_get(p=Depends(require_auth)):
 
 @app.put("/api/v1/settings")
 def settings_set(body: dict, p=Depends(require_admin)):
-    st = get_store()
-    for k, v in body.items():
-        if k in st.data["settings"] and k not in ("port", "bind",
-                                                   "default_binary"):
-            st.data["settings"][k] = v
-    st.save()
-    st.log_event("warning", f"impostazioni aggiornate da {p['username']}")
-    return st.data["settings"]
+    with lock.locked_store() as st:
+        for k, v in body.items():
+            if k in st.data["settings"] and k not in ("port", "bind",
+                                                       "default_binary"):
+                if k in ("history_keep", "backup_keep"):
+                    try:
+                        iv = int(v)
+                        if iv < 1 or iv > 5000:
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        return err(RuntimeError(f"{k} deve essere un intero 1-5000"))
+                st.data["settings"][k] = v
+        st.save()
+        st.log_event("warning", f"impostazioni aggiornate da {p['username']}")
+        return dict(st.data["settings"])
 
 
 @app.get("/api/v1/events")

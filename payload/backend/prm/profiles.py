@@ -7,6 +7,7 @@ import json
 import os
 import time
 
+from . import lock
 from . import paths
 from .redisconf import RedisConf
 from .diff import structured_diff, unified_diff
@@ -135,21 +136,21 @@ BUILTIN_PROFILES = {
 
 
 def _seed_builtins():
-    st = get_store()
-    if "profiles" not in st.data:
-        st.data["profiles"] = {}
-    seeded = False
-    for pid, prof in BUILTIN_PROFILES.items():
-        if pid not in st.data["profiles"]:
-            st.data["profiles"][pid] = {
-                "id": pid, "name": prof["name"], "category": prof["category"],
-                "description": prof["description"],
-                "directives": dict(prof["directives"]),
-                "builtin": True, "created": _now(),
-            }
-            seeded = True
-    if seeded:
-        st.save()
+    with lock.locked_store() as st:
+        if "profiles" not in st.data:
+            st.data["profiles"] = {}
+        seeded = False
+        for pid, prof in BUILTIN_PROFILES.items():
+            if pid not in st.data["profiles"]:
+                st.data["profiles"][pid] = {
+                    "id": pid, "name": prof["name"], "category": prof["category"],
+                    "description": prof["description"],
+                    "directives": dict(prof["directives"]),
+                    "builtin": True, "created": _now(),
+                }
+                seeded = True
+        if seeded:
+            st.save()
 
 
 def list_profiles():
@@ -166,66 +167,72 @@ def get_profile(pid):
 
 
 def create_profile(spec):
-    st = get_store()
-    profs = list_profiles()
-    pid = spec.get("id") or _slug(spec["name"])
-    if pid in profs:
-        raise RuntimeError(f"profilo '{pid}' già esistente")
-    prof = {
-        "id": pid, "name": spec["name"],
-        "category": spec.get("category", "custom"),
-        "description": spec.get("description", ""),
-        "directives": dict(spec.get("directives", {})),
-        "builtin": False, "created": _now(),
-    }
-    st.data["profiles"][pid] = prof
-    st.save()
-    st.log_event("info", f"profilo '{pid}' creato")
-    return prof
+    with lock.locked_store() as st:
+        profs = list_profiles()
+        pid = spec.get("id") or _slug(spec["name"])
+        if pid in profs:
+            raise RuntimeError(f"profilo '{pid}' già esistente")
+        prof = {
+            "id": pid, "name": spec["name"],
+            "category": spec.get("category", "custom"),
+            "description": spec.get("description", ""),
+            "directives": dict(spec.get("directives", {})),
+            "builtin": False, "created": _now(),
+        }
+        st.data["profiles"][pid] = prof
+        st.save()
+        st.log_event("info", f"profilo '{pid}' creato")
+        return prof
 
 
 def update_profile(pid, spec):
-    prof = get_profile(pid)
-    st = get_store()
-    for k in ("name", "category", "description"):
-        if k in spec and spec[k] is not None:
-            prof[k] = spec[k]
-    if "directives" in spec and spec["directives"] is not None:
-        # merge: le direttive non incluse nel patch restano
-        for k, v in spec["directives"].items():
-            prof["directives"][k] = v
-    if "remove_directives" in spec:
-        for k in spec["remove_directives"]:
-            prof["directives"].pop(k, None)
-    st.save()
-    st.log_event("info", f"profilo '{pid}' aggiornato")
-    return prof
+    with lock.locked_store() as st:
+        profs = list_profiles()
+        if pid not in profs:
+            raise RuntimeError(f"profilo '{pid}' non trovato")
+        prof = profs[pid]
+        for k in ("name", "category", "description"):
+            if k in spec and spec[k] is not None:
+                prof[k] = spec[k]
+        if "directives" in spec and spec["directives"] is not None:
+            # merge: le direttive non incluse nel patch restano
+            for k, v in spec["directives"].items():
+                prof["directives"][k] = v
+        if "remove_directives" in spec:
+            for k in spec["remove_directives"]:
+                prof["directives"].pop(k, None)
+        st.save()
+        st.log_event("info", f"profilo '{pid}' aggiornato")
+        return prof
 
 
 def delete_profile(pid):
-    prof = get_profile(pid)
-    st = get_store()
-    del st.data["profiles"][pid]
-    st.save()
-    st.log_event("warning", f"profilo '{pid}' rimosso")
-    return True
+    with lock.locked_store() as st:
+        if pid not in st.data["profiles"]:
+            raise RuntimeError(f"profilo '{pid}' non trovato")
+        del st.data["profiles"][pid]
+        st.save()
+        st.log_event("warning", f"profilo '{pid}' rimosso")
+        return True
 
 
 def duplicate_profile(pid, new_name=None):
-    prof = get_profile(pid)
-    base = new_name or f"{prof['name']} (copia)"
-    npid = _slug(base)
-    st = get_store()
-    i = 2
-    while npid in st.data["profiles"]:
-        npid = f"{_slug(base)}-{i}"
-        i += 1
-    new = json.loads(json.dumps(prof))
-    new.update({"id": npid, "name": new_name or base, "builtin": False,
-                "created": _now()})
-    st.data["profiles"][npid] = new
-    st.save()
-    return new
+    with lock.locked_store() as st:
+        if pid not in st.data["profiles"]:
+            raise RuntimeError(f"profilo '{pid}' non trovato")
+        prof = st.data["profiles"][pid]
+        base = new_name or f"{prof['name']} (copia)"
+        npid = _slug(base)
+        i = 2
+        while npid in st.data["profiles"]:
+            npid = f"{_slug(base)}-{i}"
+            i += 1
+        new = json.loads(json.dumps(prof))
+        new.update({"id": npid, "name": new_name or base, "builtin": False,
+                    "created": _now()})
+        st.data["profiles"][npid] = new
+        st.save()
+        return new
 
 
 def export_profile(pid):
@@ -237,15 +244,15 @@ def import_profile(text):
     prof = json.loads(text)
     if "id" not in prof or "directives" not in prof:
         raise RuntimeError("formato profilo non valido (attesi id e directives)")
-    st = get_store()
-    pid = prof["id"]
-    prof["builtin"] = False
-    prof["created"] = _now()
-    if pid in st.data["profiles"]:
-        raise RuntimeError(f"profilo '{pid}' già esistente: duplicare o rinominare prima dell'import")
-    st.data["profiles"][pid] = prof
-    st.save()
-    return prof
+    with lock.locked_store() as st:
+        pid = prof["id"]
+        prof["builtin"] = False
+        prof["created"] = _now()
+        if pid in st.data["profiles"]:
+            raise RuntimeError(f"profilo '{pid}' già esistente: duplicare o rinominare prima dell'import")
+        st.data["profiles"][pid] = prof
+        st.save()
+        return prof
 
 
 def compare_profiles(a, b):
@@ -279,12 +286,19 @@ def apply_profile_to_text(conf_text, pid_or_profile, mode="conflict"):
     conflicts = []
     for name, value in prof["directives"].items():
         current = conf.get(name)
+        value_str = str(value)
+        if value_str == "":
+            # A05: valore vuoto esplicito (es. 'save' senza snapshot): si
+            # scrive come "" quotato, valido per il file e per CONFIG SET
+            value_str = '""'
         if current is None:
-            conf.set(name, value)
-        elif current != str(value):
+            conf.set(name, value_str)
+        elif current != value_str and current != "":
             conflicts.append({"name": name, "current": current, "profile": value})
             if mode == "overwrite":
-                conf.set(name, value)
+                conf.set(name, value_str)
+        elif current == "" and value_str != '""' and mode == "overwrite":
+            conf.set(name, value_str)
     return conf.text(), conflicts
 
 

@@ -1,10 +1,10 @@
-/* pve-redis.js — Redis Manager NATIVO nella WebUI Proxmox VE (v4.1).
+/* pve-redis.js — Redis Manager NATIVO nella WebUI Proxmox VE (v4.2).
  *
  * Scheda "Redis" nel pannello Datacenter con navigazione ExtJS e stile PVE.
  * L'API del manager passa attraverso pveproxy su /api2/json/redis (stessa
  * origine, autenticazione e permessi nativi di PVE: nessuna porta esposta).
  */
-console.info('pve-redis: estensione UI nativa caricata (v4.1)');
+console.info('pve-redis: estensione UI nativa caricata (v4.2)');
 
 // ---------------------------------------------------------------------------
 // Utility
@@ -3478,6 +3478,273 @@ Ext.define('PVE.redis.ClusterCard', {
     },
 });
 
+// ---------------------------------------------------------------------------
+// Card: Backup e Restore (RDB/AOF/config/ACL) — nativa, stile PVE
+// ---------------------------------------------------------------------------
+Ext.define('PVE.redis.CardBackup', {
+    extend: 'Ext.panel.Panel',
+    alias: 'widget.prmBackupCard',
+
+    layout: 'border',
+    border: false,
+
+    initComponent: function() {
+        var me = this;
+
+        me.instGrid = Ext.create('Ext.grid.Panel', {
+            region: 'west', width: 330, split: true,
+            title: gettext('Istanza'),
+            iconCls: 'fa fa-server',
+            store: Ext.create('Ext.data.Store', {
+                fields: ['name', 'port', 'status'],
+                sorters: [{ property: 'name', direction: 'ASC' }],
+            }),
+            columns: [
+                { text: gettext('Stato'), dataIndex: 'status', width: 90,
+                  renderer: PVE.redis.Utils.statusRenderer },
+                { text: gettext('Nome'), dataIndex: 'name', flex: 1 },
+                { text: gettext('Porta'), dataIndex: 'port', width: 60 },
+            ],
+            selModel: 'rowmodel',
+        });
+
+        me.bkGrid = Ext.create('Ext.grid.Panel', {
+            region: 'center',
+            title: gettext('Backup'),
+            iconCls: 'fa fa-archive',
+            store: Ext.create('Ext.data.Store', {
+                fields: ['id', 'created', 'mode', 'redis_version', 'size',
+                         'verified', 'files', 'comment'],
+                sorters: [{ property: 'created', direction: 'DESC' }],
+            }),
+            columns: [
+                { text: gettext('Verificato'), dataIndex: 'verified', width: 90,
+                  renderer: function(v) {
+                      return v
+                          ? '<span class="prm-ok">\u25CF</span> ' +
+                            gettext('sì')
+                          : '<span class="prm-err">\u25CF</span> ' +
+                            gettext('no');
+                  } },
+                { text: gettext('Creato'), dataIndex: 'created', width: 150 },
+                { text: gettext('Modalità'), dataIndex: 'mode', width: 90 },
+                { text: gettext('Redis'), dataIndex: 'redis_version',
+                  width: 80 },
+                { text: gettext('Dimensione'), dataIndex: 'size', width: 100,
+                  renderer: PVE.redis.Utils.fmtBytes },
+                { text: gettext('File'), dataIndex: 'files', width: 160,
+                  renderer: PVE.redis.Utils.arr },
+                { text: gettext('Note'), dataIndex: 'comment', flex: 1,
+                  renderer: function(v) { return v || '-'; } },
+            ],
+            tbar: [
+                {
+                    text: gettext('Crea backup'), iconCls: 'fa fa-plus-circle',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        if (!i) { return; }
+                        me.createWindow(i.get('name'));
+                    },
+                },
+                {
+                    text: gettext('Verifica'), iconCls: 'fa fa-check-square-o',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        var b = me.selectedBk();
+                        if (!i || !b) { return; }
+                        PVE.redis.API.q('/instances/' +
+                            encodeURIComponent(i.get('name')) +
+                            '/backups/' + encodeURIComponent(b.get('id')))
+                            .then(function(d) {
+                                me.infoWindow(gettext('Verifica integrità'),
+                                    JSON.stringify(d, null, 2));
+                            }).catch(me.apiError);
+                    },
+                },
+                {
+                    text: gettext('Anteprima ripristino'),
+                    iconCls: 'fa fa-eye',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        var b = me.selectedBk();
+                        if (!i || !b) { return; }
+                        PVE.redis.API.q('/instances/' +
+                            encodeURIComponent(i.get('name')) +
+                            '/backups/' + encodeURIComponent(b.get('id')) +
+                            '/preview')
+                            .then(function(d) {
+                                me.infoWindow(gettext('Anteprima ripristino'),
+                                    JSON.stringify(d, null, 2));
+                            }).catch(me.apiError);
+                    },
+                },
+                {
+                    text: gettext('Ripristina'), iconCls: 'fa fa-undo',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        var b = me.selectedBk();
+                        if (!i || !b) { return; }
+                        me.restoreConfirm(i.get('name'), b.get('id'));
+                    },
+                },
+                '-',
+                {
+                    text: gettext('Elimina'), iconCls: 'fa fa-trash-o',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        var b = me.selectedBk();
+                        if (!i || !b) { return; }
+                        Ext.Msg.confirm(gettext('Conferma'),
+                            gettext('Eliminare il backup') + ' "' +
+                            b.get('id') + '"?',
+                            function(btn) {
+                                if (btn !== 'yes') { return; }
+                                PVE.redis.API.request('DELETE',
+                                    '/instances/' +
+                                    encodeURIComponent(i.get('name')) +
+                                    '/backups/' +
+                                    encodeURIComponent(b.get('id')))
+                                    .then(function() { me.reloadBackups(); })
+                                    .catch(me.apiError);
+                            });
+                    },
+                },
+                '->',
+                {
+                    text: gettext('Aggiorna'), iconCls: 'fa fa-refresh',
+                    handler: function() { me.reloadBackups(); },
+                },
+            ],
+            selModel: 'rowmodel',
+        });
+
+        me.items = [me.instGrid, me.bkGrid];
+        me.callParent();
+        me.apiError = function(e) {
+            Ext.Msg.alert(gettext('Errore'), e.message ||
+                          gettext('operazione fallita'));
+        };
+        me.reloadInstances = me.reloadInstances.bind(me);
+        me.reloadBackups = me.reloadBackups.bind(me);
+        me.instGrid.on('selectionchange', function() {
+            me.reloadBackups();
+        });
+        PVE.redis.API.bus.on('instanceschanged', me.reloadInstances, me);
+        me.on('destroy', function() {
+            PVE.redis.API.bus.un('instanceschanged', me.reloadInstances, me);
+        });
+        me.reloadInstances();
+    },
+
+    selectedInst: function() {
+        return this.instGrid.getSelection()[0] || null;
+    },
+
+    selectedBk: function() {
+        return this.bkGrid.getSelection()[0] || null;
+    },
+
+    reloadInstances: function() {
+        var me = this;
+        return PVE.redis.API.q('/instances').then(function(list) {
+            me.instGrid.getStore().loadData(list || []);
+            if (me.instGrid.getSelection().length === 0 &&
+                me.instGrid.getStore().getCount() > 0) {
+                me.instGrid.setSelection(
+                    me.instGrid.getStore().getAt(0));
+            }
+            me.reloadBackups();
+        }).catch(function() {});
+    },
+
+    reloadBackups: function() {
+        var me = this;
+        var i = me.selectedInst();
+        if (!i) {
+            me.bkGrid.getStore().loadData([]);
+            return Promise.resolve();
+        }
+        return PVE.redis.API.q('/instances/' +
+            encodeURIComponent(i.get('name')) + '/backups')
+            .then(function(list) {
+                me.bkGrid.getStore().loadData(list || []);
+            }).catch(me.apiError);
+    },
+
+    createWindow: function(name) {
+        var me = this;
+        var win = Ext.create('Ext.window.Window', {
+            title: gettext('Crea backup') + ' - ' + name,
+            width: 420, modal: true,
+            layout: 'fit',
+            items: [{
+                xtype: 'form', bodyPadding: 10,
+                layout: 'anchor', defaults: { anchor: '100%' },
+                items: [
+                    { xtype: 'combobox', fieldLabel: gettext('Modalità'),
+                      name: 'mode', value: 'full',
+                      editable: false,
+                      store: ['full', 'rdb', 'aof'],
+                      queryMode: 'local',
+                    },
+                    { xtype: 'textfield', fieldLabel: gettext('Note'),
+                      name: 'comment', allowBlank: true },
+                ],
+                buttons: [
+                    { text: gettext('Annulla'), handler: function() {
+                        win.close();
+                    } },
+                    { text: gettext('Crea'), handler: function() {
+                        var form = win.down('form').getForm();
+                        if (!form.isValid()) { return; }
+                        PVE.redis.API.post('/instances/' +
+                            encodeURIComponent(name) + '/backups',
+                            form.getValues())
+                            .then(function() { win.close(); me.reloadBackups(); })
+                            .catch(me.apiError);
+                    } },
+                ],
+            }],
+        });
+        win.show();
+    },
+
+    restoreConfirm: function(name, bid) {
+        var me = this;
+        Ext.Msg.show({
+            title: gettext('Ripristino'),
+            message: gettext('Ripristinare il backup') + ' "' + bid + '" ' +
+                     gettext('sull\'istanza') + ' "' + name + '"?\n' +
+                     gettext('I dati correnti verranno conservati per il rollback.'),
+            buttons: Ext.Msg.OKCANCEL,
+            icon: Ext.Msg.QUESTION,
+            fn: function(btn) {
+                if (btn !== 'ok') { return; }
+                PVE.redis.API.post('/instances/' +
+                    encodeURIComponent(name) + '/backups/' +
+                    encodeURIComponent(bid) + '/restore',
+                    { confirm: true })
+                    .then(function(d) {
+                        Ext.Msg.alert(gettext('Ripristino completato'),
+                            JSON.stringify(d, null, 2));
+                        me.reloadBackups();
+                        PVE.redis.API.bus.fireEvent('instanceschanged');
+                    }).catch(me.apiError);
+            },
+        });
+    },
+
+    infoWindow: function(title, text) {
+        var win = Ext.create('Ext.window.Window', {
+            title: title, width: 560, height: 380, modal: true,
+            layout: 'fit',
+            items: [{ xtype: 'textarea', readOnly: true, value: text,
+                      scrollable: true }],
+        });
+        win.show();
+    },
+});
+
 /* Registra il gruppo "Redis" nel menu del NODO (pve), SOTTO Ceph e
  * SOPRA Replication.
  *
@@ -3515,6 +3782,8 @@ Ext.override(PVE.node.Config, {
                      'fa fa-user-secret'],
                     ['redis-profiles', gettext('Profili'),
                      'prmProfilesCard', 'fa fa-clone'],
+                    ['redis-backup', gettext('Backup'),
+                     'prmBackupCard', 'fa fa-archive'],
                     ['redis-workloads', gettext('Workload PVE'),
                      'prmWorkloadsCard', 'fa fa-cubes'],
                     ['redis-changes', gettext('Modifiche'),

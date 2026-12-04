@@ -32,9 +32,21 @@ else
 fi
 python3 -m compileall -q payload/backend/prm && ok "compileall backend" || ko "compileall backend"
 find payload/backend/prm -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+# nessun artefatto di test deve restare nel payload
+if [ -e payload/backend/var/store.json ] || [ -e payload/backend/var/store.json.lock ]; then
+    ko "artefatti di test nel payload (payload/backend/var)"
+else
+    ok "payload pulito (nessun store di test)"
+fi
 
 echo "=== 3. integrità checksum ==="
 if bash tests/verify-checksums.sh >/dev/null 2>&1; then ok "checksum payload"; else ko "checksum payload"; fi
+if bash tests/test-checksum-regression.sh >/dev/null 2>&1; then ok "regressione checksum (4 classi di errore)"; else ko "regressione checksum"; fi
+
+echo "=== 3b. test unitari backend (fase 2 + fase 3) ==="
+if python3 tests/test_phase2.py >/dev/null 2>&1; then ok "test fase 2 (auth/ACL/firewall/metriche)"; else ko "test fase 2"; fi
+if python3 tests/test_phase3.py >/dev/null 2>&1; then ok "test fase 3 (default auth/clone/requirepass/store/backup)"; else ko "test fase 3"; fi
+if python3 tests/test_concurrency.py >/dev/null 2>&1; then ok "concorrenza interprocesso (150 aggiornamenti)"; else ko "concorrenza interprocesso"; fi
 
 echo "=== 4. patch: idempotenza e rifiuto su ancore mancanti ==="
 TMPD="$(mktemp -d)"

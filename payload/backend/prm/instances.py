@@ -7,15 +7,18 @@ Ogni istanza è isolata con:
 - porta e file di configurazione propri.
 """
 import grp
+import hashlib
 import os
 import pwd
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import time
 
 from . import caps as capslib
+from . import lock
 from . import paths
 from .redisconf import RedisConf
 from .storage import get_store
@@ -82,6 +85,25 @@ WantedBy=multi-user.target
 
 def _err(msg):
     raise RuntimeError(msg)
+
+
+def _acl_hash(password):
+    """Hash SHA-256 esadecimale per il file users.acl (Redis 8: prefisso '#')."""
+    return hashlib.sha256(password.encode()).hexdigest()
+
+
+def _default_acl_line(inst):
+    """Riga del file users.acl per l'utente default.
+
+    P0: mai 'nopass' per impostazione predefinita. L'utente default è
+    l'identità amministrativa dell'istanza e DEVE essere protetto dalla
+    password (coerente con requirepass)."""
+    h = inst.get("default_password_hash")
+    if not h:
+        raise RuntimeError(
+            f"istanza '{inst.get('name')}': hash password default assente; "
+            f"eseguire la migrazione di autenticazione (prm instance auth-migrate)")
+    return f"user default on #{h} ~* &* +@all"
 
 
 def list_instances():
@@ -189,12 +211,23 @@ def _port_free(p):
 
 
 def create_instance(spec, start=True, enable=True, apply_profile=None):
-    """spec: name, binary?, version?, port?, bind?, dirs?, resources?, description?"""
+    """spec: name, binary?, version?, port?, bind?, dirs?, resources?, description?
+
+    P0 sicurezza: ogni nuova istanza nasce con autenticazione obbligatoria:
+    - requirepass generato casualmente (scritto in redis.conf);
+    - utente default con password hashata nel file ACL (MAI nopass);
+    - permessi ristretti (0640 root:<utente istanza>) per conf e ACL.
+    """
+    with lock.locked_store() as st:
+        return _create_locked(st, spec, start=start, enable=enable,
+                              apply_profile=apply_profile)
+
+
+def _create_locked(st, spec, start=True, enable=True, apply_profile=None):
     apply_profile = apply_profile or spec.get("apply_profile")
     name = spec["name"].strip().lower()
     if not NAME_RE.match(name):
         _err("nome non valido: usare [a-z0-9-], 2-31 caratteri, inizio lettera")
-    st = get_store()
     if name in st.data["instances"]:
         _err(f"istanza '{name}' già esistente")
     if spec.get("user") and spec["user"] in ("root",):
@@ -226,6 +259,9 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
     conf_path = os.path.join(conf_dir, "redis.conf")
     acl_path = os.path.join(conf_dir, "users.acl")
 
+    # password amministrativa generata per QUESTA istanza (identità indipendente)
+    admin_pw = secrets.token_hex(16)
+
     # utente di sistema dedicato
     if not _user_exists(user):
         subprocess.run(["useradd", "--system", "--no-create-home",
@@ -234,7 +270,10 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
 
     for d in (data_dir, log_dir, run_dir, conf_dir):
         os.makedirs(d, exist_ok=True, mode=0o750)
-        shutil.chown(d, user=user, group=user)
+        try:
+            shutil.chown(d, user=user, group=user)
+        except LookupError:
+            pass  # utente assente solo in ambiente di test isolato
 
     bind = str(spec.get("bind", paths.DEFAULT_REDIS_BIND))
     if "\n" in bind or "\r" in bind:
@@ -249,14 +288,27 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
     conf_text = BASE_CONF_TEMPLATE.format(
         name=name, bind=bind, port=port, conf_dir=conf_dir,
         run_dir=run_dir, log_dir=log_dir, data_dir=data_dir)
+    # autenticazione obbligatoria: requirepass coerente con il default ACL
+    conf_text += f"requirepass {admin_pw}\n"
     if apply_profile:
         from .profiles import apply_profile_to_text
         conf_text, _ = apply_profile_to_text(conf_text, apply_profile,
                                              mode="overwrite")
+        if not re.search(r'^requirepass\s+\S+', conf_text, re.M):
+            conf_text += f"requirepass {admin_pw}\n"
     with open(conf_path, "w") as f:
         f.write(conf_text)
     with open(acl_path, "w") as f:
-        f.write("user default on nopass ~* &* +@all\n")
+        f.write(f"user default on #{_acl_hash(admin_pw)} ~* &* +@all\n")
+    # permessi ristretti: contengono credenziali (requirepass / hash ACL)
+    try:
+        shutil.chown(conf_path, user="root", group=user)
+        shutil.chown(acl_path, user="root", group=user)
+    except LookupError:
+        # l'utente di sistema può mancare solo in ambiente di test isolato
+        pass
+    os.chmod(conf_path, 0o640)
+    os.chmod(acl_path, 0o640)
 
     resources = spec.get("resources") or {}
     if not isinstance(resources, dict):
@@ -293,6 +345,7 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
         "system_user": user,
         "enabled": enable,
         "profile": apply_profile or None,
+        "default_password_hash": _acl_hash(admin_pw),
         "resources": {
             "memory_max": resources.get("memory_max", "1G"),
             "cpu_quota": resources.get("cpu_quota", 200),   # % (200 = 2 core)
@@ -303,7 +356,8 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
     }
     st.data["instances"][name] = inst
     st.save()
-    st.log_event("info", f"istanza '{name}' creata (porta {port}, Redis {version})")
+    st.log_event("info", f"istanza '{name}' creata (porta {port}, Redis {version}, "
+                         f"autenticazione obbligatoria)")
     if enable:
         control(name, "enable")
     if start:
@@ -328,136 +382,204 @@ def _write_unit(name, unit_path, binary, conf_path, user, data_dir, log_dir,
 
 
 def update_instance(name, patch):
-    inst = get_instance(name)
-    st = get_store()
-    protected = {"name", "conf_path", "acl_path", "data_dir", "log_dir",
-                 "run_dir", "conf_dir", "system_user", "created_at"}
-    requires_rewrite = False
-    bind_changed = False
-    binary_changed = False
-    for k, v in patch.items():
-        if k in protected or v is None:
-            continue
-        if k == "resources":
-            if not isinstance(v, dict):
-                _err("risorse non valide")
-            cur_resources = inst.setdefault("resources", {})
-            if "memory_max" in v:
-                mem = str(v["memory_max"])
-                if not re.fullmatch(r'[1-9][0-9]*(?:[KMGTP]|[KMG]i)?B?', mem):
-                    _err("memory_max non valido")
-            if "cpu_quota" in v:
-                cpu = int(v["cpu_quota"])
-                if cpu < 1 or cpu > 6400:
-                    _err("cpu_quota fuori intervallo")
-            if "io_weight" in v:
-                io = int(v["io_weight"])
-                if io < 1 or io > 10000:
-                    _err("io_weight fuori intervallo")
-            cur_resources.update(v)
-            requires_rewrite = True
-        elif k == "port":
-            v = int(v)
-            if v < 1 or v > 65535:
-                _err("porta fuori intervallo")
-            for other, other_inst in st.data["instances"].items():
-                if other != name and int(other_inst.get("port", 0)) == v:
-                    _err(f"porta {v} già assegnata all'istanza '{other}'")
-            if not _port_free(v):
-                _err(f"porta {v} in uso")
-            inst[k] = v
-            bind_changed = True
-            requires_rewrite = True
-        elif k == "bind":
-            bind = str(v)
-            if "\n" in bind or "\r" in bind:
-                _err("bind non valido")
-            try:
-                socket.inet_pton(socket.AF_INET, bind)
-            except OSError:
+    """Applica un patch all'istanza (porta, bind, binary, risorse, ...).
+
+    A08: il re-invio dello stesso valore di porta NON è un errore; il cambio
+    di binario ricalcola la versione Redis.
+    """
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            _err(f"istanza '{name}' non trovata")
+        protected = {"name", "conf_path", "acl_path", "data_dir", "log_dir",
+                     "run_dir", "conf_dir", "system_user", "created_at",
+                     "default_password_hash"}
+        requires_rewrite = False
+        bind_changed = False
+        binary_changed = False
+        for k, v in patch.items():
+            if k in protected or v is None:
+                continue
+            if k == "resources":
+                if not isinstance(v, dict):
+                    _err("risorse non valide")
+                cur_resources = inst.setdefault("resources", {})
+                if "memory_max" in v:
+                    mem = str(v["memory_max"])
+                    if not re.fullmatch(r'[1-9][0-9]*(?:[KMGTP]|[KMG]i)?B?', mem):
+                        _err("memory_max non valido")
+                if "cpu_quota" in v:
+                    cpu = int(v["cpu_quota"])
+                    if cpu < 1 or cpu > 6400:
+                        _err("cpu_quota fuori intervallo")
+                if "io_weight" in v:
+                    io = int(v["io_weight"])
+                    if io < 1 or io > 10000:
+                        _err("io_weight fuori intervallo")
+                cur_resources.update(v)
+                requires_rewrite = True
+            elif k == "port":
+                v = int(v)
+                if v < 1 or v > 65535:
+                    _err("porta fuori intervallo")
+                if v != int(inst.get("port") or 0):
+                    # A08: stesso valore -> nessun controllo (non è un errore)
+                    for other, other_inst in st.data["instances"].items():
+                        if other != name and int(other_inst.get("port", 0)) == v:
+                            _err(f"porta {v} già assegnata all'istanza '{other}'")
+                    if not _port_free(v):
+                        _err(f"porta {v} in uso")
+                    inst[k] = v
+                    bind_changed = True
+                    requires_rewrite = True
+            elif k == "bind":
+                bind = str(v)
+                if "\n" in bind or "\r" in bind:
+                    _err("bind non valido")
                 try:
-                    socket.inet_pton(socket.AF_INET6, bind)
+                    socket.inet_pton(socket.AF_INET, bind)
                 except OSError:
-                    _err("bind deve essere un indirizzo IP")
-            inst[k] = bind
-            bind_changed = True
-        elif k == "binary":
-            if not os.access(str(v), os.X_OK):
-                _err(f"binario non eseguibile: {v}")
-            inst[k] = str(v)
-            binary_changed = True
-        elif k in ("version",):
-            inst[k] = str(v)
-        else:
-            inst[k] = v
-    st.save()
-    # B02: la modifica di bind/port deve raggiungere redis.conf, quella di
-    # binary l'unit systemd — coerenza tra store, file e servizio.
-    if bind_changed:
-        conf = RedisConf.load(inst["conf_path"])
-        conf.set("bind", inst["bind"])
-        if "port" in patch:
-            conf.set("port", str(inst["port"]))
-        conf.save(inst["conf_path"])
-    if requires_rewrite or binary_changed:
-        _write_unit(name, os.path.join(paths.SYS_UNIT_DIR, _unit_name(name)),
-                    inst["binary"], inst["conf_path"], inst["system_user"],
-                    inst["data_dir"], inst["log_dir"], inst["run_dir"],
-                    inst["resources"])
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
-        st.log_event("info", f"istanza '{name}': risorse/unit aggiornate")
-    if bind_changed or binary_changed:
-        st.log_event("warning", f"istanza '{name}': bind/binary aggiornati "
-                                f"(configurazione persistente); per applicare "
-                                f"al servizio attivo usare Riavvia")
-    return inst
+                    try:
+                        socket.inet_pton(socket.AF_INET6, bind)
+                    except OSError:
+                        _err("bind deve essere un indirizzo IP")
+                inst[k] = bind
+                bind_changed = True
+            elif k == "binary":
+                if not os.access(str(v), os.X_OK):
+                    _err(f"binario non eseguibile: {v}")
+                inst[k] = str(v)
+                # A08: la versione deve riflettere il binario effettivo
+                try:
+                    out = subprocess.run([str(v), "--version"],
+                                         capture_output=True, text=True,
+                                         timeout=10)
+                    inst["version"] = capslib.parse_version(
+                        out.stdout + out.stderr)
+                except Exception:
+                    pass
+                binary_changed = True
+            elif k in ("version",):
+                inst[k] = str(v)
+            else:
+                inst[k] = v
+        st.save()
+        # B02: la modifica di bind/port deve raggiungere redis.conf, quella di
+        # binary l'unit systemd — coerenza tra store, file e servizio.
+        if bind_changed:
+            conf = RedisConf.load(inst["conf_path"])
+            conf.set("bind", inst["bind"])
+            if "port" in patch:
+                conf.set("port", str(inst["port"]))
+            conf.save(inst["conf_path"])
+        if requires_rewrite or binary_changed:
+            _write_unit(name, os.path.join(paths.SYS_UNIT_DIR, _unit_name(name)),
+                        inst["binary"], inst["conf_path"], inst["system_user"],
+                        inst["data_dir"], inst["log_dir"], inst["run_dir"],
+                        inst["resources"])
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+            st.log_event("info", f"istanza '{name}': risorse/unit aggiornate")
+        if bind_changed or binary_changed:
+            st.log_event("warning", f"istanza '{name}': bind/binary aggiornati "
+                                    f"(configurazione persistente); per applicare "
+                                    f"al servizio attivo usare Riavvia")
+        return inst
 
 
 def clone_instance(name, new_name, copy_data=False):
-    src = get_instance(name)
-    spec = {
-        "name": new_name, "binary": src["binary"], "version": src["version"],
-        "port": None, "bind": src["bind"],
-        "resources": src.get("resources", {}),
-        "description": f"clone di {name}",
-    }
-    if src["conf_path"] and os.path.isfile(src["conf_path"]):
-        pass  # la config viene ricreata dal template; meglio copiare?
-    inst = create_instance(spec, start=False, enable=False)
-    # copia la configurazione (senza parametri identità che vengono riscritti)
-    src_conf = RedisConf.load(src["conf_path"])
-    src_conf.set("port", inst["port"])
-    src_conf.set("pidfile", f"{inst['run_dir']}/{new_name}.pid")
-    src_conf.set("logfile", f"{inst['log_dir']}/{new_name}.log")
-    src_conf.set("dir", inst["data_dir"])
-    if src_conf.get("unixsocket"):
-        src_conf.set("unixsocket", os.path.join(inst["run_dir"], "redis.sock"))
-    src_conf.save(inst["conf_path"])
-    # eredita il profilo della sorgente
-    if src.get("profile"):
-        inst["profile"] = src["profile"]
-        st = get_store()
-        st.save()
-    if copy_data:
-        for fn in ("dump.rdb", "appendonlydir"):
-            s = os.path.join(src["data_dir"], fn)
-            if os.path.exists(s):
-                d = os.path.join(inst["data_dir"], fn)
-                if os.path.isdir(s):
-                    shutil.copytree(s, d, symlinks=True)
-                else:
-                    shutil.copy2(s, d)
-        _chown_tree(inst["data_dir"], inst["system_user"])
-    if src.get("enabled"):
-        control(new_name, "enable")
-    if status(name).get("active") == "active":
-        control(new_name, "start")
-    return inst
+    """Clona un'istanza in modo transazionale con identità indipendente.
+
+    A03: la nuova istanza NON eredita credenziali: password default nuova
+    (generata da create_instance), utenti ACL clonati con password nuove,
+    aclfile riscritto sul percorso proprio. In caso di errore in una
+    qualsiasi fase, la creazione viene annullata (rollback pulito)."""
+    from . import acl as aclmod
+    if not new_name or not NAME_RE.match(str(new_name).strip().lower()):
+        _err("nome clone non valido: usare [a-z0-9-], 2-31 caratteri")
+    new_name = str(new_name).strip().lower()
+    with lock.locked_store() as st:
+        src = st.data["instances"].get(name)
+        if not src:
+            _err(f"istanza '{name}' non trovata")
+        if new_name == name:
+            _err("il clone deve avere un nome diverso dall'originale")
+        if new_name in st.data["instances"]:
+            _err(f"istanza '{new_name}' già esistente")
+        spec = {
+            "name": new_name, "binary": src["binary"], "version": src["version"],
+            "port": None, "bind": src["bind"],
+            "resources": src.get("resources", {}),
+            "description": f"clone di {name}",
+        }
+        inst = None
+        try:
+            # 1. creazione della nuova identità (password default NUOVA)
+            inst = _create_locked(st, spec, start=False, enable=False)
+            # 2. configurazione copiata con identità riscritte
+            src_conf = RedisConf.load(src["conf_path"])
+            # credenziali MAI ereditate: requirepass rigenerato per il clone
+            clone_pw = secrets.token_hex(16)
+            src_conf.set("requirepass", clone_pw)
+            src_conf.set("aclfile", inst["acl_path"])   # A03: mai l'ACL sorgente
+            src_conf.set("port", inst["port"])
+            src_conf.set("pidfile", f"{inst['run_dir']}/{new_name}.pid")
+            src_conf.set("logfile", f"{inst['log_dir']}/{new_name}.log")
+            src_conf.set("dir", inst["data_dir"])
+            if src_conf.get("unixsocket"):
+                src_conf.set("unixsocket", os.path.join(inst["run_dir"], "redis.sock"))
+            src_conf.save(inst["conf_path"])
+            inst["default_password_hash"] = _acl_hash(clone_pw)
+            # 3. ACL: utenti clonati con password RIGENERATE (mai riusare)
+            cloned_users = []
+            for u in list(src.get("acl_users", [])):
+                nu = dict(u)
+                nu["password"] = aclmod.acl_hash(secrets.token_hex(16))
+                nu.pop("nopass", None)
+                cloned_users.append(nu)
+            inst["acl_users"] = cloned_users
+            aclmod.write_acl_file(new_name)
+            # 4. profilo e descrizione ereditati
+            if src.get("profile"):
+                inst["profile"] = src["profile"]
+            # 5. dati (facoltativo)
+            if copy_data:
+                for fn in ("dump.rdb", "appendonlydir"):
+                    s = os.path.join(src["data_dir"], fn)
+                    if os.path.exists(s):
+                        d = os.path.join(inst["data_dir"], fn)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, symlinks=True)
+                        else:
+                            shutil.copy2(s, d)
+                _chown_tree(inst["data_dir"], inst["system_user"])
+            st.save()
+            # 6. stato del servizio come la sorgente
+            if src.get("enabled"):
+                control(new_name, "enable")
+            if status(name).get("active") == "active":
+                control(new_name, "start")
+            st.log_event("info", f"istanza '{new_name}' creata come clone di "
+                                 f"'{name}' (ACL e credenziali indipendenti)")
+            return inst
+        except Exception as e:
+            # rollback pulito: l'istanza parziale viene rimossa
+            try:
+                if new_name in st.data["instances"]:
+                    _delete_locked(st, new_name, keep_data=False)
+            except Exception:
+                pass
+            raise RuntimeError(f"clonazione fallita e annullata: {e}")
 
 
 def delete_instance(name, keep_data=False):
-    inst = get_instance(name)
-    st = get_store()
+    with lock.locked_store() as st:
+        if name not in st.data["instances"]:
+            _err(f"istanza '{name}' non trovata")
+        return _delete_locked(st, name, keep_data=keep_data)
+
+
+def _delete_locked(st, name, keep_data=False):
+    inst = st.data["instances"][name]
     try:
         control(name, "stop")
     except Exception:
@@ -474,9 +596,18 @@ def delete_instance(name, keep_data=False):
     if _user_exists(inst["system_user"]):
         subprocess.run(["userdel", inst["system_user"]], capture_output=True)
     if not keep_data:
-        shutil.rmtree(inst["data_dir"], ignore_errors=True)
-        shutil.rmtree(inst["log_dir"], ignore_errors=True)
-        shutil.rmtree(inst["conf_dir"], ignore_errors=True)
+        # protezione: si rimuovono SOLO le directory canoniche dell'istanza
+        # (mai percorsi personalizzati che potrebbero appartenere ad altro)
+        for key, root in (("data_dir", paths.SYS_DATA_DIR),
+                          ("log_dir", paths.SYS_LOG_DIR),
+                          ("conf_dir", paths.SYS_CONF_DIR)):
+            p = inst.get(key)
+            expected = os.path.join(root, name)
+            if p and p == expected:
+                shutil.rmtree(p, ignore_errors=True)
+            elif p:
+                st.log_event("warning", f"istanza '{name}': directory {key} "
+                                        f"personalizzata ({p}) NON rimossa")
     del st.data["instances"][name]
     st.save()
     st.log_event("warning", f"istanza '{name}' rimossa (keep_data={keep_data})")
@@ -484,23 +615,25 @@ def delete_instance(name, keep_data=False):
 
 
 def control(name, action):
-    inst = get_instance(name)
-    cmds = {"start": ["start"], "stop": ["stop"], "restart": ["restart"],
-            "enable": ["enable"], "disable": ["disable"]}
-    if action not in cmds:
-        _err(f"azione '{action}' non valida")
-    r = subprocess.run(["systemctl"] + cmds[action] + [_unit_name(name)],
-                       capture_output=True, text=True)
-    if action in ("enable", "disable"):
-        st = get_store()
-        inst["enabled"] = action == "enable"
-        st.save()
-    if r.returncode != 0:
-        _err(f"systemctl {action} fallito: {r.stderr.strip() or r.stdout.strip()}")
-    get_store().log_event("info", f"istanza '{name}': {action}")
-    if action == "start":
-        _wait_ready(inst)
-    return status(name)
+    with lock.locked_store() as st:
+        if name not in st.data["instances"]:
+            _err(f"istanza '{name}' non trovata")
+        inst = st.data["instances"][name]
+        cmds = {"start": ["start"], "stop": ["stop"], "restart": ["restart"],
+                "enable": ["enable"], "disable": ["disable"]}
+        if action not in cmds:
+            _err(f"azione '{action}' non valida")
+        r = subprocess.run(["systemctl"] + cmds[action] + [_unit_name(name)],
+                           capture_output=True, text=True)
+        if action in ("enable", "disable"):
+            inst["enabled"] = action == "enable"
+            st.save()
+        if r.returncode != 0:
+            _err(f"systemctl {action} fallito: {r.stderr.strip() or r.stdout.strip()}")
+        st.log_event("info", f"istanza '{name}': {action}")
+        if action == "start":
+            _wait_ready(inst)
+        return status(name)
 
 
 def _wait_ready(inst, timeout=15):
@@ -638,6 +771,88 @@ def live_config(name):
 def _instance_password(inst):
     conf = RedisConf.load(inst["conf_path"])
     return conf.get("requirepass")
+
+
+def ensure_instance_auth(name, new_password=None):
+    """P0 migrazione: garantisce autenticazione obbligatoria su un'istanza.
+
+    Se l'istanza è già protetta (requirepass presente, default ACL senza
+    nopass, hash coerente) non cambia nulla. Altrimenti:
+    - genera (o usa, se fornito) un nuovo requirepass;
+    - riscrive users.acl con 'user default on #<hash>' (mai nopass);
+    - applica a caldo nell'ordine sicuro: CONFIG SET requirepass, poi
+      ACL LOAD (con la nuova password);
+    - verifica: PING autenticato = PONG, PING senza auth = NOAUTH.
+    """
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            _err(f"istanza '{name}' non trovata")
+        conf = RedisConf.load(inst["conf_path"])
+        cur_pw = conf.get("requirepass") or None
+        acl_text = ""
+        if os.path.isfile(inst["acl_path"]):
+            with open(inst["acl_path"]) as f:
+                acl_text = f.read()
+        default_nopass = bool(re.search(
+            r'^user\s+default\s+.*\bnopass\b', acl_text, re.M))
+        expected_hash = inst.get("default_password_hash")
+        secured = bool(cur_pw) and not default_nopass and bool(expected_hash)
+        if secured and not new_password:
+            return {"status": "already_secured", "instance": name}
+
+        new_pw = new_password or cur_pw or secrets.token_hex(16)
+        new_hash = _acl_hash(new_pw)
+        inst["default_password_hash"] = new_hash
+        st.save()
+
+        active = status(name).get("active") == "active"
+
+        def _cli(pw, *args):
+            cmd = ["redis-cli", "-p", str(inst["port"])] + list(args)
+            env = dict(os.environ)
+            if pw:
+                env["REDISCLI_AUTH"] = pw
+            return subprocess.run(cmd, env=env, capture_output=True,
+                                  text=True, timeout=10)
+
+        if active:
+            # 1. CONFIG SET requirepass con la password correntemente attiva
+            #    (o senza auth se l'istanza era nopass)
+            r = _cli(cur_pw, "CONFIG", "SET", "requirepass", new_pw)
+            if r.returncode != 0 or "OK" not in (r.stdout or ""):
+                raise RuntimeError(f"CONFIG SET requirepass fallito: "
+                                   f"{r.stderr.strip() or r.stdout.strip()}")
+            # 2. riscrive il file ACL (default con hash nuovo) e lo applica
+            from . import acl as aclmod
+            aclmod.write_acl_file(name)
+            r = _cli(new_pw, "ACL", "LOAD")
+            if r.returncode != 0:
+                raise RuntimeError(f"ACL LOAD fallito: "
+                                   f"{r.stderr.strip() or r.stdout.strip()}")
+
+        # 3. configurazione su disco coerente
+        conf.set("requirepass", new_pw)
+        conf.save(inst["conf_path"])
+        os.chmod(inst["conf_path"], 0o640)
+        try:
+            shutil.chown(inst["conf_path"], user="root", group=inst["system_user"])
+        except OSError:
+            pass
+
+        # 4. verifica su Redis: autenticata = PONG, non autenticata = NOAUTH
+        verification = {}
+        if active:
+            ok = _cli(new_pw, "PING")
+            verification["auth_ping"] = ok.stdout.strip()
+            bad = _cli(None, "PING")
+            verification["noauth_ping"] = bad.stdout.strip()
+            verification["noauth_rc"] = bad.returncode
+        st.log_event("warning", f"istanza '{name}': autenticazione "
+                                f"obbligatoria applicata (default non nopass, "
+                                f"verifica={verification})")
+        return {"status": "secured", "instance": name,
+                "verification": verification}
 
 
 def journal(name, lines=200):

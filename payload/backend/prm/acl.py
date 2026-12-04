@@ -2,6 +2,13 @@
 
 Il manager è sorgente di verità: genera il file users.acl dell'istanza e lo
 applica con ACL LOAD (modifica a caldo, senza riavvio).
+
+P0 sicurezza:
+- l'utente 'default' NON è mai nopass: è protetto dalla password dell'istanza
+  (requirepass), con hash coerente in default_password_hash;
+- 'default' non è modificabile dagli endpoint utenti: la sua password segue
+  requirepass e la rotazione passa dal change management;
+- gli utenti applicativi hanno i privilegi minimi definiti dal workload.
 """
 import hashlib
 import os
@@ -9,6 +16,7 @@ import secrets
 import subprocess
 
 from . import instances
+from . import lock
 from .redisconf import RedisConf
 from .storage import get_store
 
@@ -47,44 +55,57 @@ def upsert_user(name, spec):
     S03: la password non viene MAI memorizzata in chiaro: nello store resta
     solo l'hash SHA-256 esadecimale, lo stesso che viene scritto nel file
     users.acl (accettato anche da Redis 8, verificato empiricamente)."""
-    inst = instances.get_instance(name)
     username = spec["name"].strip()
+    if username == "default":
+        raise RuntimeError("l'utente 'default' non è modificabile: usare la "
+                           "rotazione requirepass (Configurazione)")
     if not username or any(c in username for c in " \t"):
         raise RuntimeError("nome utente ACL non valido")
-    users = list_users(name)
-    cur = next((u for u in users if u["name"] == username), None)
-    if cur is None:
-        cur = {"name": username, "created": _now()}
-        users.append(cur)
-    for k in ("on", "nopass", "keys", "channels", "commands", "selectors", "comment"):
-        if k in spec:
-            cur[k] = spec[k]
-    if spec.get("password") is not None and spec["password"] != "":
-        cur["password"] = acl_hash(spec["password"])
-        cur["nopass"] = False
-    if spec.get("nopass"):
-        cur["password"] = None
-    _store_users(inst, users)
-    get_store().log_event("info", f"istanza '{name}': utente ACL '{username}' aggiornato")
-    return cur
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            raise RuntimeError(f"istanza '{name}' non trovata")
+        users = list(inst.get("acl_users", []))
+        cur = next((u for u in users if u["name"] == username), None)
+        if cur is None:
+            cur = {"name": username, "created": _now()}
+            users.append(cur)
+        for k in ("on", "nopass", "keys", "channels", "commands", "selectors", "comment"):
+            if k in spec:
+                cur[k] = spec[k]
+        if spec.get("password") is not None and spec["password"] != "":
+            cur["password"] = acl_hash(spec["password"])
+            cur["nopass"] = False
+        if spec.get("nopass"):
+            cur["password"] = None
+        _store_users(inst, users)
+        st.log_event("info", f"istanza '{name}': utente ACL '{username}' aggiornato")
+        return cur
 
 
 def delete_user(name, username):
-    inst = instances.get_instance(name)
-    users = [u for u in list_users(name) if u["name"] != username]
-    _store_users(inst, users)
-    get_store().log_event("warning", f"istanza '{name}': utente ACL '{username}' rimosso")
-    return True
+    if username == "default":
+        raise RuntimeError("l'utente 'default' non è eliminabile (protetto da requirepass)")
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            raise RuntimeError(f"istanza '{name}' non trovata")
+        users = [u for u in inst.get("acl_users", []) if u["name"] != username]
+        _store_users(inst, users)
+        st.log_event("warning", f"istanza '{name}': utente ACL '{username}' rimosso")
+        return True
 
 
 def render_acl(inst, users=None):
     """Genera il contenuto del file users.acl.
 
     Nota: il parser ACL di Redis non accetta commenti nel file esterno.
-    Le password sono sempre hash SHA-256 esadecimali (mai in chiaro)."""
-    users = users if users is not None else list_users(inst["name"])
+    Le password sono sempre hash SHA-256 esadecimali (mai in chiaro).
+    L'utente default è SEMPRE autenticato (mai nopass): usa l'hash in
+    default_password_hash, coerente con requirepass."""
+    users = users if users is not None else list(inst.get("acl_users", []))
     major = int(str(inst.get("version", "8")).split(".")[0])
-    lines = ["user default on nopass ~* &* +@all"]
+    lines = [instances._default_acl_line(inst)]
     for u in users:
         lines.append(render_user_line(u, major))
     return "\n".join(lines) + "\n"
@@ -134,28 +155,36 @@ def write_acl_file(name):
     text = render_acl(inst)
     with open(inst["acl_path"], "w") as f:
         f.write(text)
+    # contiene hash delle credenziali: permessi ristretti
+    try:
+        import shutil as _shutil
+        _shutil.chown(inst["acl_path"], user="root", group=inst["system_user"])
+        os.chmod(inst["acl_path"], 0o640)
+    except (OSError, LookupError):
+        pass
     return text
 
 
 def apply_acl(name):
     """Scrive users.acl e applica a caldo con ACL LOAD sull'istanza attiva."""
-    inst = instances.get_instance(name)
-    write_acl_file(name)
-    if instances.status(name).get("active") != "active":
-        get_store().log_event("info", f"istanza '{name}': ACL scritti su disco "
-                                      f"(istanza non attiva)")
-        return {"applied": "file_only"}
-    pw = instances._instance_password(inst)
-    cmd = ["redis-cli", "-p", str(inst["port"])]
-    env = dict(os.environ)
-    if pw:
-        env["REDISCLI_AUTH"] = pw  # S04: mai password negli argv
-    r = subprocess.run(cmd + ["ACL", "LOAD"], env=env,
-                       capture_output=True, text=True, timeout=10)
-    if r.returncode != 0:
-        raise RuntimeError(f"ACL LOAD fallito: {r.stderr.strip() or r.stdout.strip()}")
-    get_store().log_event("info", f"istanza '{name}': ACL applicati a caldo (ACL LOAD)")
-    return {"applied": "live"}
+    with lock.locked_store():
+        inst = instances.get_instance(name)
+        write_acl_file(name)
+        if instances.status(name).get("active") != "active":
+            get_store().log_event("info", f"istanza '{name}': ACL scritti su disco "
+                                          f"(istanza non attiva)")
+            return {"applied": "file_only"}
+        pw = instances._instance_password(inst)
+        cmd = ["redis-cli", "-p", str(inst["port"])]
+        env = dict(os.environ)
+        if pw:
+            env["REDISCLI_AUTH"] = pw  # S04: mai password negli argv
+        r = subprocess.run(cmd + ["ACL", "LOAD"], env=env,
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            raise RuntimeError(f"ACL LOAD fallito: {r.stderr.strip() or r.stdout.strip()}")
+        get_store().log_event("info", f"istanza '{name}': ACL applicati a caldo (ACL LOAD)")
+        return {"applied": "live"}
 
 
 def effective_users(name):

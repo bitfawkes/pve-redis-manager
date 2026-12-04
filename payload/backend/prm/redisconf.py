@@ -171,11 +171,16 @@ class RedisConf:
 
     # ---------------- query ----------------
     def get(self, name):
-        """Valore della prima occorrenza: stringa per direttive singole, lista per multiple."""
+        """Valore della prima occorrenza: stringa per direttive singole, lista per multiple.
+
+        Una direttiva senza argomenti (es. 'save ' o 'save ""') vale "": mai
+        lista vuota (A05: evitava CONFIG SET save '[]')."""
         hits = self._index.get(name.lower(), [])
         if not hits:
             return None
         vals = [' '.join(e.args) for e in hits if e.args]
+        if not vals:
+            return ""
         if len(vals) == 1:
             return vals[0]
         return vals

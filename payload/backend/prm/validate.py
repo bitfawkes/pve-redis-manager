@@ -121,11 +121,18 @@ def _validate_value(name, value, meta):
             pass
     if name == "maxmemory-policy" and value == "noeviction":
         pass  # ammesso, nessun errore
+    if name == "requirepass":
+        # P0: l'autenticazione amministrativa è obbligatoria
+        if not value or value.strip() in ('', '""', "''"):
+            return "requirepass non può essere vuoto (autenticazione obbligatoria)"
     if name == "notify-keyspace-events":
         if not re.match(r'^[KEg$lshzxeA]*$', value):
             return f"flag eventi non validi: '{value}' (attesi K E g $ l s h z x e A)"
     if name == "save":
-        parts = value.split()
+        v = value.strip()
+        if v in ("", '""'):
+            return None  # snapshot disabilitati: valido
+        parts = v.split()
         if len(parts) % 2:
             return "save richiede coppie 'secondi modifiche'"
         for s, c in zip(parts[0::2], parts[1::2]):
