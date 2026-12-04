@@ -14,6 +14,7 @@
   },
   "system": {
     "required": ["systemd", "pveproxy (porta 8006)", "gruppo www-data", "gruppo redismgr e utenti rds-<istanza> creati dal manager a runtime"],
-    "port": "8443 esclusivamente su 127.0.0.1 (nessuna regola firewall da aprire)"
+    "port": "8443 esclusivamente su 127.0.0.1 (nessuna regola firewall da aprire)",
+    "sysctl": "vm.overcommit_memory=1 impostato dall'installer (BGSAVE/BGREWRITEAOF senza warning), ripristinato dall'uninstaller"
   }
 }

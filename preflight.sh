@@ -39,6 +39,16 @@ DEBVER="$(cat /etc/debian_version 2>/dev/null || echo unknown)"
 ARCH="$(uname -m)"
 ok "pve-manager $MGRVER (major $MAJOR) | Debian $DEBVER | arch $ARCH"
 
+# architettura: verificata personalmente solo x86_64
+[ "$ARCH" = "x86_64" ] \
+    || fatal "architettura $ARCH non verificata (verificata: x86_64). Installazione interrotta prima di qualsiasi modifica"
+ok "architettura x86_64 verificata"
+
+# Debian: la serie PVE 9 richiede trixie (13); nessuna altra base verificata
+[ "${DEBVER%%.*}" = "13" ] \
+    || fatal "Debian $DEBVER non verificato per pve-manager $MGRVER (verificato: 13/trixie). Installazione interrotta prima di qualsiasi modifica"
+ok "Debian trixie (13) verificato"
+
 # 4. compatibilità: la serie verificata è la 9.x (testata di persona: 9.3.1)
 if [ "$MAJOR" != "9" ]; then
     fatal "serie pve-manager $MAJOR non verificata (supportata: 9.x). Installazione interrotta prima di qualsiasi modifica"
@@ -109,6 +119,14 @@ fi
 # 10. gruppo www-data (per la lettura del segreto da parte di pveproxy)
 getent group www-data >/dev/null 2>&1 || fail "gruppo www-data assente"
 ok "gruppo www-data presente"
+
+# 11. vm.overcommit_memory (impostato a 1 dall'installer se diverso)
+OM="$(cat /proc/sys/vm/overcommit_memory 2>/dev/null || echo 0)"
+if [ "$OM" = "1" ]; then
+    ok "vm.overcommit_memory = 1"
+else
+    warn "vm.overcommit_memory = $OM: verrà impostato a 1 dall'installer (ripristinabile)"
+fi
 
 echo "=== preflight completato: sistema pronto ==="
 exit 0

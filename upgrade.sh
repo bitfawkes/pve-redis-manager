@@ -34,17 +34,19 @@ if [ "$MODE" = "--check" ]; then
 fi
 
 if [ ! -d "$PRM_HOME" ]; then
-    info "nessuna installazione esistente: eseguo install.sh"
+    info "nessuna installazione esistente (caso A): eseguo install.sh"
     bash "$REPO_ROOT/install.sh"
     exit $?
 fi
 
 info "aggiornamento pve-redis-integration: $CURRENT -> $AVAILABLE"
+info "(install.sh rileva il caso: B=upgrade conservativo, C=verifica se già aggiornata)"
 bash "$REPO_ROOT/preflight.sh"
 
-# install.sh è idempotente e conserva var/ (store, metriche) e segreti
+# install.sh è idempotente e conserva var/ (store, metriche), etc/ (segreti),
+# le istanze pveredis-* e tutti i dati Redis
 bash "$REPO_ROOT/install.sh"
 
 info "verifica post-aggiornamento"
 bash "$REPO_ROOT/install.sh" --verify
-info "aggiornamento completato: $AVAILABLE"
+info "aggiornamento completato: $(cat "$PRM_HOME/VERSION" 2>/dev/null || echo "$AVAILABLE")"

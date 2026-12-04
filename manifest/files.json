@@ -30,7 +30,8 @@
   "pve_new": [
     "/usr/share/pve-manager/js/pve-redis.js",
     "/usr/share/perl5/PVE/API2/Redis.pm",
-    "/etc/pve-redis/proxy.secret (0640 root:www-data, generato)"
+    "/etc/pve-redis/proxy.secret (0640 root:www-data, generato)",
+    "/etc/sysctl.d/99-redis-overcommit.conf (vm.overcommit_memory=1, con stato di ripristino in /etc/pve-redis/sysctl-overcommit.prev)"
   ],
   "systemd_units": [
     "pve-redis-manager.service (API HTTPS su 127.0.0.1:8443, cert PVE)",
@@ -42,9 +43,18 @@
     "/etc/pve-redis/<istanza>/redis.conf e users.acl",
     "/var/lib/pve-redis/<istanza>/ (dati RDB/AOF)",
     "/var/log/pve-redis/<istanza>.log",
-    "/run/pve-redis/<istanza>.pid, .sock",
+    "/run/pve-redis/<istanza>.pid, .sock (ricreati a ogni avvio via tmpfiles)",
+    "/etc/tmpfiles.d/pve-redis.conf (persistenza /run dopo i riavvii)",
     "/etc/systemd/system/pveredis-<istanza>.service",
     "utente di sistema rds-<istanza>, gruppo redismgr"
   ],
-  "integration_version": "1.0.3"
+  "runtime_created_by_installer": [
+    "$PRM_HOME/etc/secret.key (0600, JWT locale)",
+    "/etc/pve-redis/proxy.secret (0640 root:www-data)",
+    "/etc/sysctl.d/99-redis-overcommit.conf e /etc/pve-redis/sysctl-overcommit.prev (stato overcommit, ripristinati dall'uninstaller)",
+    "$PRM_HOME/var/pve-ui/*.orig (originali PVE prima della patch)",
+    "$PRM_HOME/var/install-report.txt (report dell'ultima installazione)",
+    "/var/log/pve-redis-install.log (log dell'installer)"
+  ],
+  "integration_version": "1.1.0"
 }

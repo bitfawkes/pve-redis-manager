@@ -122,6 +122,43 @@ def _unit_name(name):
     return f"{paths.UNIT_PREFIX}{name}.service"
 
 
+def _tmpfiles_path():
+    return "/etc/tmpfiles.d/pve-redis.conf"
+
+
+def sync_tmpfiles(instances=None):
+    """Rigenera /etc/tmpfiles.d/pve-redis.conf e crea subito le directory /run.
+
+    /run è un tmpfs: al riavvio del nodo le directory
+    /run/pve-redis/<istanza> vengono cancellate. Le unit pveredis-* hanno
+    ReadWritePaths su quelle directory: se non esistono, systemd fallisce il
+    setup del namespace (226/NAMESPACE) e le istanze non partono. Questa voce
+    garantisce la ricreazione a ogni avvio (systemd-tmpfiles-setup.service è
+    ordinato prima di basic.target, quindi prima di tutte le unit istanza).
+    """
+    if instances is None:
+        st = get_store()
+        instances = st.data.get("instances", {})
+    lines = [
+        "# Gestito da pve-redis-manager (prm). NON editare a mano.",
+        "# Ricrea /run/pve-redis/<istanza> dopo il wipe di /run al riavvio.",
+        "d /run/pve-redis 0755 root root -",
+    ]
+    for name, inst in sorted(instances.items()):
+        run_dir = inst.get("run_dir") or os.path.join(paths.SYS_RUN_DIR, name)
+        user = inst.get("system_user") or paths.INSTANCE_USER_PREFIX + name
+        lines.append(f"d {run_dir} 0750 {user} {user} -")
+    path = _tmpfiles_path()
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o644)
+    # applica subito (crea solo le directory mancanti; non tocca le esistenti)
+    subprocess.run(["systemd-tmpfiles", "--create", path],
+                   capture_output=True, check=False)
+
+
 # --- CPU in tempo reale del processo redis (come lo status PVE) ---
 _cpu_cache = {}
 
@@ -358,6 +395,8 @@ def _create_locked(st, spec, start=True, enable=True, apply_profile=None):
     st.save()
     st.log_event("info", f"istanza '{name}' creata (porta {port}, Redis {version}, "
                          f"autenticazione obbligatoria)")
+    # persistenza /run dopo i riavvii del nodo (systemd-tmpfiles)
+    sync_tmpfiles(st.data["instances"])
     if enable:
         control(name, "enable")
     if start:
@@ -600,6 +639,7 @@ def _delete_locked(st, name, keep_data=False):
         # (mai percorsi personalizzati che potrebbero appartenere ad altro)
         for key, root in (("data_dir", paths.SYS_DATA_DIR),
                           ("log_dir", paths.SYS_LOG_DIR),
+                          ("run_dir", paths.SYS_RUN_DIR),
                           ("conf_dir", paths.SYS_CONF_DIR)):
             p = inst.get(key)
             expected = os.path.join(root, name)
@@ -623,6 +663,8 @@ def _delete_locked(st, name, keep_data=False):
     del st.data["instances"][name]
     st.save()
     st.log_event("warning", f"istanza '{name}' rimossa (keep_data={keep_data})")
+    # aggiorna le voci tmpfiles: nessuna directory /run orfana al riavvio
+    sync_tmpfiles(st.data["instances"])
     return True
 
 

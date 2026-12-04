@@ -1,6 +1,6 @@
 {
   "integration": "pve-redis-integration",
-  "integration_version": "1.0.3",
+  "integration_version": "1.1.0",
   "tested": [
     {
       "pve_manager": "9.3.1",
@@ -27,7 +27,10 @@
   "support_policy": {
     "min_pve_major": 9,
     "max_pve_major": 9,
+    "arch": "x86_64 (solo architettura verificata: altre architetture interrompono l'installazione)",
+    "debian": "13/trixie (derivato dalla serie PVE 9)",
     "enforcement": "anchor-check",
+    "install_cases": "A=fresh (installazione completa), B=upgrade/repair (aggiornamento conservativo: dati, segreti, store e istanze mai toccati), C=current (verifica di integrità, nessuna modifica)",
     "note": "L'installazione verifica le ancore esatte in /usr/share/pve-manager/index.html.tpl e /usr/share/perl5/PVE/API2.pm PRIMA di applicare qualsiasi modifica. Se la struttura interna non corrisponde (ad esempio perché una versione futura di pve-manager cambia quei file), l'installer si interrompe senza toccare nulla. È stata verificata personalmente solo la combinazione sopra: versioni diverse della serie 9.x non bloccano a priori l'installazione, ma la compatibilità effettiva dipende dalla verifica delle ancore."
   },
   "known_incompatible": [],

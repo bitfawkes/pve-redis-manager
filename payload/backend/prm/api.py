@@ -35,10 +35,13 @@ from .storage import get_store
 @asynccontextmanager
 async def lifespan(_app):
     metricsmod.start_collector()
+    # ricrea le directory /run delle istanze dopo il wipe al riavvio del
+    # nodo e rigenera /etc/tmpfiles.d/pve-redis.conf (allineato allo store)
+    instmod.sync_tmpfiles()
     yield
 
 
-app = FastAPI(title="pve-redis-manager", version="1.0.3",
+app = FastAPI(title="pve-redis-manager", version="1.1.0",
               description="Gestione nativa istanze Redis su Proxmox VE",
               docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=lifespan)
