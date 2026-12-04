@@ -1,0 +1,8 @@
+[Unit]
+Description=Riapplica il proxy API2 di pve-redis dopo aggiornamenti pve-manager
+
+[Path]
+PathModified=/usr/share/perl5/PVE/API2.pm
+
+[Install]
+WantedBy=multi-user.target

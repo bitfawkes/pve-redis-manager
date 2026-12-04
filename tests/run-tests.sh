@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# ============================================================================
+# pve-redis-integration — test automatici (senza modificare il sistema)
+#
+# 1. sintassi bash di tutti gli script
+# 2. sintassi JS della GUI e Python del backend
+# 3. integrità checksum del payload
+# 4. idempotenza e sicurezza delle patch (su fixture temporanee, con
+#    verifica che ancore mancanti = nessuna modifica + codice 2)
+# 5. preflight e dry-run SOLO se eseguiti su un nodo PVE come root
+# ============================================================================
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); echo "  [OK]   $1"; }
+ko()  { FAIL=$((FAIL + 1)); echo "  [FAIL] $1"; }
+
+echo "=== 1. sintassi bash ==="
+for f in install.sh uninstall.sh upgrade.sh preflight.sh \
+         payload/backend/bin/prm-ui-patch tools/gen-checksums.sh; do
+    if bash -n "$f" 2>/dev/null; then ok "bash -n $f"; else ko "bash -n $f"; fi
+done
+
+echo "=== 2. sintassi JS e Python ==="
+if command -v node >/dev/null 2>&1; then
+    node --check payload/gui/pve-redis.js && ok "node --check pve-redis.js" \
+        || ko "node --check pve-redis.js"
+else
+    echo "  [skip] node non disponibile"
+fi
+python3 -m compileall -q payload/backend/prm && ok "compileall backend" || ko "compileall backend"
+find payload/backend/prm -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+
+echo "=== 3. integrità checksum ==="
+if bash tests/verify-checksums.sh >/dev/null 2>&1; then ok "checksum payload"; else ko "checksum payload"; fi
+
+echo "=== 4. patch: idempotenza e rifiuto su ancore mancanti ==="
+TMPD="$(mktemp -d)"
+trap 'rm -rf "$TMPD"' EXIT
+
+# fixture index.html.tpl (solo l'ancora nativa)
+cat > "$TMPD/index.html.tpl" <<'EOF'
+    <script type="text/javascript" src="/pve2/ext6/locale/locale-en.js?ver=7.0.0"></script>
+    <script type="text/javascript">
+    if (typeof(PVE) === 'undefined') PVE = {};
+EOF
+
+# fixture API2.pm (solo le ancore native)
+cat > "$TMPD/API2.pm" <<'EOF'
+use PVE::API2::Plugins;
+
+use PVE::API2::Pool;
+__PACKAGE__->register_method({
+    subclass => "PVE::API2::Plugins",
+    path => 'plugins',
+});
+__PACKAGE__->register_method({
+    subclass => "PVE::API2::Pool",
+    path => 'pool',
+});
+EOF
+
+cp "$TMPD/index.html.tpl" "$TMPD/t1.orig"
+cp "$TMPD/API2.pm" "$TMPD/a1.orig"
+
+python3 payload/patches/patch-index-html.py "$TMPD/index.html.tpl" "1.0.0" >/dev/null 2>&1 \
+    && ok "patch index 1ª esecuzione" || ko "patch index 1ª esecuzione"
+grep -q 'pve-redis.js?ver=1.0.0' "$TMPD/index.html.tpl" \
+    && ok "tag script inserito" || ko "tag script inserito"
+python3 payload/patches/patch-index-html.py "$TMPD/index.html.tpl" "1.0.0" >/dev/null 2>&1 \
+    && ok "patch index 2ª esecuzione (idempotente)" || ko "patch index idempotente"
+# verifica: una sola occorrenza del tag
+[ "$(grep -c 'pve-redis.js' "$TMPD/index.html.tpl")" = 1 ] \
+    && ok "nessun tag duplicato" || ko "tag duplicati"
+
+python3 payload/patches/patch-api2.pm.py "$TMPD/API2.pm" >/dev/null 2>&1 \
+    && ok "patch API2 1ª esecuzione" || ko "patch API2 1ª esecuzione"
+grep -q 'use PVE::API2::Redis;' "$TMPD/API2.pm" && ok "use inserito" || ko "use inserito"
+python3 payload/patches/patch-api2.pm.py "$TMPD/API2.pm" >/dev/null 2>&1 \
+    && ok "patch API2 2ª esecuzione (idempotente)" || ko "patch API2 idempotente"
+[ "$(grep -c 'API2::Redis' "$TMPD/API2.pm")" = 2 ] \
+    && ok "nessuna riga duplicata in API2.pm" || ko "righe duplicate in API2.pm"
+
+# fixture incompatibile: ancore mancanti → nessuna modifica + exit 2
+echo "file senza ancore" > "$TMPD/bad.tpl"
+before="$(sha256sum "$TMPD/bad.tpl" | cut -d' ' -f1)"
+python3 payload/patches/patch-index-html.py "$TMPD/bad.tpl" "1.0.0" >/dev/null 2>&1 && rc=0 || rc=$?
+after="$(sha256sum "$TMPD/bad.tpl" | cut -d' ' -f1)"
+if [ "$rc" = 2 ] && [ "$before" = "$after" ]; then
+    ok "ancore mancanti: exit 2 e file NON modificato"
+else
+    ko "ancore mancanti: comportamento errato (rc=$rc)"
+fi
+
+echo "=== 5. preflight sul nodo corrente (solo se PVE root) ==="
+if [ "$(id -u)" = 0 ] && [ -d /etc/pve ]; then
+    if bash preflight.sh >/dev/null 2>&1; then ok "preflight su questo nodo"; else ko "preflight su questo nodo"; fi
+    if bash install.sh --dry-run >/dev/null 2>&1; then ok "install.sh --dry-run"; else ko "install.sh --dry-run"; fi
+else
+    echo "  [skip] non root o non PVE"
+fi
+
+echo ""
+echo "=== RISULTATO: $PASS ok, $FAIL ko ==="
+[ "$FAIL" = 0 ]

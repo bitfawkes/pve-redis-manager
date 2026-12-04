@@ -1,0 +1,10 @@
+# runtime e artefatti locali
+*.pyc
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.orig
+*.tmp
+/backup/

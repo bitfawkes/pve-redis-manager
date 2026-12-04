@@ -1,0 +1,6 @@
+[Unit]
+Description=Reinstall pve-redis UI extension
+
+[Service]
+Type=oneshot
+ExecStart=@@PRM_HOME@@/bin/prm-ui-patch

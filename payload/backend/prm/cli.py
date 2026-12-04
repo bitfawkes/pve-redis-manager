@@ -1,0 +1,226 @@
+"""CLI 'prm' — interfaccia a riga di comando con le stesse capacità dell'API."""
+import argparse
+import json
+import os
+import sys
+
+
+def _out(obj):
+    if isinstance(obj, str):
+        print(obj)
+    else:
+        print(json.dumps(obj, indent=2, default=str))
+
+
+def cmd_system(args):
+    from . import caps as capslib
+    _out(capslib.find_binaries())
+
+
+def cmd_caps(args):
+    from . import caps as capslib
+    if args.refresh:
+        try:
+            report = None
+            for path, info in capslib.find_binaries().items():
+                try:
+                    report = capslib.calibrate(path)
+                    break
+                except Exception as e:
+                    print(f"calibrazione {path}: {e}", file=sys.stderr)
+            if report:
+                _out({"ok": True, "redis_version": report["redis_version"],
+                      "directives": len(report["directives"])})
+        except Exception as e:
+            _out({"ok": False, "error": str(e)})
+    else:
+        _out(capslib.list_reports())
+
+
+def cmd_instance(args):
+    from . import instances as I
+    try:
+        if args.action == "list":
+            out = []
+            for name, i in I.list_instances().items():
+                s = I.status(name)
+                out.append({**i, "status": s["active"], "live": s["info"]})
+            _out(out)
+        elif args.action == "create":
+            spec = {"name": args.name, "port": args.port, "bind": args.bind,
+                    "apply_profile": args.profile,
+                    "resources": {"memory_max": args.memory,
+                                  "cpu_quota": args.cpu} if (args.memory or args.cpu) else None,
+                    "description": args.description or ""}
+            _out(I.create_instance({k: v for k, v in spec.items() if v is not None},
+                                   start=not args.no_start))
+        elif args.action == "delete":
+            _out(I.delete_instance(args.name, keep_data=args.keep_data))
+        elif args.action == "clone":
+            _out(I.clone_instance(args.name, args.new_name, copy_data=args.copy_data))
+        elif args.action in ("start", "stop", "restart", "enable", "disable"):
+            _out(I.control(args.name, args.action))
+        elif args.action == "status":
+            _out(I.status(args.name))
+        elif args.action == "logs":
+            print(I.journal(args.name, args.lines))
+        elif args.action == "show":
+            _out(I.get_instance(args.name))
+        else:
+            print("azione non valida", file=sys.stderr)
+    except Exception as e:
+        _out({"error": str(e)})
+
+
+def cmd_config(args):
+    from . import change as C
+    from . import instances as I
+    from .redisconf import RedisConf
+    try:
+        inst = I.get_instance(args.instance)
+        if args.action == "show":
+            with open(inst["conf_path"]) as f:
+                print(f.read())
+        elif args.action == "set":
+            with open(inst["conf_path"]) as f:
+                conf = RedisConf(text=f.read())
+            for k, v in args.set:
+                conf.set(k, v)
+            ch = C.stage_config(args.instance, {"text": conf.text()},
+                                actor=args.actor or "cli",
+                                comment=args.comment or "")
+            _out({"staged": ch["id"], "validation": ch["validation"],
+                  "impact": ch["impact"]})
+        elif args.action == "apply":
+            _out(C.apply_change(args.change, allow_restart=args.allow_restart,
+                                actor=args.actor or "cli"))
+        elif args.action == "rollback":
+            _out(C.rollback_change(args.change, actor=args.actor or "cli"))
+        elif args.action == "list":
+            _out(C.list_changes(args.instance))
+        elif args.action == "validate":
+            with open(inst["conf_path"]) as f:
+                text = f.read()
+            from . import validate
+            _out(validate.validate_conf(text, version=inst["version"],
+                                        boot_test=args.boot_test,
+                                        binary=inst["binary"]))
+    except Exception as e:
+        _out({"error": str(e)})
+
+
+def cmd_user(args):
+    from . import auth
+    try:
+        if args.action == "add":
+            _out(auth.add_local_user(args.username, args.password, args.role))
+        elif args.action == "delete":
+            _out(auth.remove_local_user(args.username))
+        elif args.action == "list":
+            _out(auth.list_local_users())
+        elif args.action == "password":
+            auth.set_local_password(args.username, args.password)
+            _out({"ok": True})
+    except Exception as e:
+        _out({"error": str(e)})
+
+
+def cmd_workload(args):
+    from . import workloads as W
+    try:
+        if args.action == "list":
+            _out(W.list_workloads())
+        elif args.action == "set":
+            _out(W.set_workload(args.vmid, {
+                "instance": args.instance, "keys": args.keys.split(",") if args.keys else [],
+                "channels": args.channels.split(",") if args.channels else [],
+                "commands": args.commands}))
+        elif args.action == "unset":
+            _out(W.unset_workload(args.vmid))
+        elif args.action == "regen":
+            _out(W.regenerate_workload_acls())
+    except Exception as e:
+        _out({"error": str(e)})
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="prm", description="pve-redis-manager")
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("system")
+    sp.set_defaults(fn=cmd_system)
+
+    cp = sub.add_parser("caps")
+    cp.add_argument("--refresh", action="store_true")
+    cp.set_defaults(fn=cmd_caps)
+
+    ip = sub.add_parser("instance")
+    ip.add_argument("action", choices=["list", "create", "delete", "clone",
+                                       "start", "stop", "restart", "enable",
+                                       "disable", "status", "logs", "show"])
+    ip.add_argument("name", nargs="?")
+    ip.add_argument("--port", type=int)
+    ip.add_argument("--bind")
+    ip.add_argument("--profile")
+    ip.add_argument("--memory")
+    ip.add_argument("--cpu", type=int)
+    ip.add_argument("--description")
+    ip.add_argument("--no-start", action="store_true")
+    ip.add_argument("--keep-data", action="store_true")
+    ip.add_argument("--copy-data", action="store_true")
+    ip.add_argument("--new-name")
+    ip.add_argument("--lines", type=int, default=200)
+    ip.set_defaults(fn=cmd_instance)
+
+    cf = sub.add_parser("config")
+    cf.add_argument("action", choices=["show", "set", "apply", "rollback",
+                                       "list", "validate"])
+    cf.add_argument("instance", nargs="?")
+    cf.add_argument("--set", nargs=2, action="append", metavar=("KEY", "VALUE"))
+    cf.add_argument("--change")
+    cf.add_argument("--allow-restart", action="store_true")
+    cf.add_argument("--comment")
+    cf.add_argument("--actor")
+    cf.add_argument("--boot-test", action="store_true")
+    cf.set_defaults(fn=cmd_config)
+
+    up = sub.add_parser("user")
+    up.add_argument("action", choices=["add", "delete", "list", "password"])
+    up.add_argument("username", nargs="?")
+    up.add_argument("--password")
+    up.add_argument("--role", default="admin")
+    up.set_defaults(fn=cmd_user)
+
+    wp = sub.add_parser("workload")
+    wp.add_argument("action", choices=["list", "set", "unset", "regen"])
+    wp.add_argument("vmid", nargs="?")
+    wp.add_argument("--instance")
+    wp.add_argument("--keys")
+    wp.add_argument("--channels")
+    wp.add_argument("--commands", default="+@all -@admin -@dangerous")
+    wp.set_defaults(fn=cmd_workload)
+
+    sp2 = sub.add_parser("serve")
+    sp2.add_argument("--host", default="127.0.0.1")
+    sp2.add_argument("--port", type=int, default=8383)
+    sp2.set_defaults(fn=cmd_serve)
+    return p
+
+
+def cmd_serve(args):
+    import uvicorn
+    uvicorn.run("prm.api:app", host=args.host, port=args.port, log_level="warning")
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if not getattr(args, "fn", None):
+        parser.print_help()
+        return 1
+    args.fn(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

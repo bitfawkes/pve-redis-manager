@@ -1,0 +1,24 @@
+{
+  "integration": "pve-redis-integration",
+  "integration_version": "1.0.0",
+  "tested": [
+    {
+      "pve_manager": "9.3.1",
+      "pve_manager_build": "4cbab754a7da645d",
+      "debian": "13.8",
+      "arch": "x86_64",
+      "kernel": "7.0.14-8-pve",
+      "proxmox_widget_toolkit": "5.2.23",
+      "extjs": "7.0",
+      "status": "verified"
+    }
+  ],
+  "support_policy": {
+    "min_pve_major": 9,
+    "max_pve_major": 9,
+    "enforcement": "anchor-check",
+    "note": "L'installazione verifica le ancore esatte in /usr/share/pve-manager/index.html.tpl e /usr/share/perl5/PVE/API2.pm PRIMA di applicare qualsiasi modifica. Se la struttura interna non corrisponde (ad esempio perché una versione futura di pve-manager cambia quei file), l'installer si interrompe senza toccare nulla. È stata verificata personalmente solo la combinazione sopra: versioni diverse della serie 9.x non bloccano a priori l'installazione, ma la compatibilità effettiva dipende dalla verifica delle ancore."
+  },
+  "known_incompatible": [],
+  "survival_after_upgrade": "Le unit systemd path pve-redis-ui.path e pve-redis-api2.path riapplicano automaticamente i componenti UI e proxy dopo ogni aggiornamento dei pacchetti pve-manager; pve-redis-cert.path riavvia il manager dopo la rotazione del certificato PVE."
+}

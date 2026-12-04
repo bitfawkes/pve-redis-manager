@@ -1,0 +1,6 @@
+[Unit]
+Description=Riavvio pve-redis-manager dopo rotazione certificato PVE
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl try-restart pve-redis-manager.service

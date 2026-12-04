@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch del certificato PVE per pve-redis-manager
+
+[Path]
+PathChanged=/etc/pve/local/pve-ssl.pem
+
+[Install]
+WantedBy=multi-user.target

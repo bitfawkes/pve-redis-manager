@@ -1,0 +1,19 @@
+{
+  "apt": {
+    "required": ["redis-server", "redis-tools", "python3", "python3-venv", "openssl"],
+    "note": "redis-server/redis-tools dal repository Debian trixie (5:8.0.2-3+deb13u3 verificato); python3-venv e openssl per l'ambiente isolato e il segreto del proxy."
+  },
+  "python": {
+    "manager": "fastapi==0.165.1",
+    "runtime": ["pydantic (transitiva)", "starlette (transitiva)", "uvicorn==0.55.0"],
+    "note": "Installati in un virtualenv dedicato /opt/pve-redis-manager/venv con pip, da requirements.txt. Non vengono toccati i pacchetti Python di sistema di Proxmox."
+  },
+  "perl": {
+    "modules": ["HTTP::Request", "JSON", "LWP::UserAgent", "URI::Escape"],
+    "provided_by": "pve-manager (libhttp-message-perl, libjson-perl, libwww-perl, liburi-perl già presenti su Proxmox VE standard)"
+  },
+  "system": {
+    "required": ["systemd", "pveproxy (porta 8006)", "gruppo www-data", "gruppo redismgr e utenti rds-<istanza> creati dal manager a runtime"],
+    "port": "8443 esclusivamente su 127.0.0.1 (nessuna regola firewall da aprire)"
+  }
+}

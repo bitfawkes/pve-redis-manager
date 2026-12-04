@@ -1,0 +1,187 @@
+# Proxmox Redis Integration
+
+> Integrazione nativa di **Redis** nella WebUI di **Proxmox VE**, indipendente e completa.
+
+![Proxmox VE](https://img.shields.io/badge/Proxmox_VE-9.x-orange) ![Debian](https://img.shields.io/badge/Debian-13.x_(trixie)-red) ![License](https://img.shields.io/badge/License-MIT-blue) ![Version](https://img.shields.io/badge/Version-1.0.0-green)
+
+**Sviluppato e mantenuto da bitfawkes.**
+
+*Progetto indipendente: non è un'estensione ufficiale di Proxmox VE. Proxmox VE è un marchio di Proxmox Server Solutions GmbH.*
+
+---
+
+## Cos'è
+
+Proxmox Redis Integration aggiunge a Proxmox VE una gestione completa di istanze **Redis**, nativamente integrata nella WebUI (ExtJS), con backend dedicato, API autenticate e un menu dedicato nel nodo:
+
+- 📊 **Dashboard** per istanza: 7 grafici (CPU, memoria, operazioni/sec, client, hit/miss, comandi, chiavi) con griglia temporale identica ai grafici RRD del Sommario (1 minuto per la vista Ora, 30 min per Giorno/Settimana/Mese), zoom 2D, undo zoom;
+- 🗄️ **Istanze**: creazione, avvio, arresto, riavvio, clonazione, eliminazione, log; ogni istanza è isolata (utente `rds-<nome>`, unit `pveredis-<nome>.service`, directory dati/log dedicate, limiti di risorse);
+- ⚙️ **Configurazione**: modifica di bind, porta, binario, risorse e direttive, con validazione e anteprima diff, staging e applicazione tracciata;
+- 👥 **ACL Redis**: utenti, password (solo hash SHA-256), canali, comandi e selettori, con applicazione atomica;
+- 🗂️ **Profili**: modelli di configurazione riapplicabili con confronto dettagliato;
+- 🖥️ **Workload PVE**: associazione delle istanze alle VM/CT di Proxmox (IP letti dalla config PVE);
+- 🔄 **Modifiche** (change management): ogni modifica è staged, validata, applicata o annullata, con cronologia completa;
+- 🛠️ **Impostazioni**: parametri globali e stato dei servizi;
+- 📈 **Panoramica cluster** (voce "Redis" del menu): visualizzazione tipo Sommario Datacenter con stato, risorse aggregate (gauge nativi CPU/Memoria/Disco) e griglia delle istanze;
+- 🔔 **Aggiornamenti**: la versione Redis nel riepilogo mostra la spunta verde se aggiornata, il punto interrogativo giallo se c'è un aggiornamento apt disponibile, con collegamento diretto al pannello Updates del nodo.
+
+## Architettura
+
+```text
+WebUI PVE (ExtJS, /usr/share/pve-manager/js/pve-redis.js)
+      │  /api2/json/redis/*  (auth e permessi PVE nativi)
+      ▼
+pveproxy (porta 8006)
+      │  PVE::API2::Redis (proxy Perl, /usr/share/perl5/PVE/API2/Redis.pm)
+      │  segreto condiviso /etc/pve-redis/proxy.secret
+      ▼
+pve-redis-manager (FastAPI + uvicorn, SOLO 127.0.0.1:8443, cert PVE)
+      │  /opt/pve-redis-manager  (backend Python, store JSON, metriche SQLite)
+      ▼
+Istanze Redis (systemd pveredis-<nome>.service, utenti rds-<nome>, ACL SHA-256)
+```
+
+- **Nessuna porta aggiuntiva esposta**: l'API del manager è raggiungibile solo attraverso pveproxy, con l'autenticazione e i permessi PVE (`Sys.Audit` in lettura, `Sys.Modify` per le mutazioni).
+- **Sopravvivenza agli aggiornamenti PVE**: tre unit `path` systemd riapplicano automaticamente i componenti UI/API2 dopo ogni aggiornamento di `pve-manager` e riavviano il manager alla rotazione del certificato.
+
+## Versioni Proxmox supportate
+
+| Versione pve-manager | Stato |
+|---|---|
+| **9.3.1** (Debian 13.8, x86_64) | ✅ verificata (ambiente di sviluppo) |
+| Serie 9.x | installazione consentita con **verifica delle ancore**: se la struttura di `index.html.tpl` o `API2.pm` non corrisponde, l'installer si ferma **senza modificare nulla** |
+| Serie 8.x e precedenti | ❌ non supportate |
+
+Vedi [`manifest/compatibility.json`](manifest/compatibility.json).
+
+## Requisiti
+
+- Nodo **Proxmox VE 9.x** (testato su 9.3.1), architettura x86_64
+- Accesso come **root**
+- Connessione a Internet per apt e pip (solo in fase di installazione)
+- Nessuna personalizzazione di `/usr/share/pve-manager/index.html.tpl` e `/usr/share/perl5/PVE/API2.pm` che rimuova le ancore native
+
+## Installazione rapida
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/bitfawkes/Proxmox-Redis-Integration/main/install.sh)"
+```
+
+Oppure, clonando il repository:
+
+```bash
+git clone https://github.com/bitfawkes/Proxmox-Redis-Integration.git
+cd Proxmox-Redis-Integration
+./install.sh
+```
+
+> ⚠️ I comandi via `raw.githubusercontent.com` sono attivi dopo la pubblicazione del repository. Verificare sempre il contenuto dello script prima di eseguirlo.
+
+### Modalità
+
+| Comando | Descrizione |
+|---|---|
+| `./install.sh` | installazione completa (idempotente) |
+| `./install.sh --dry-run` | solo verifiche e piano dei passi, nessuna modifica |
+| `./install.sh --verify` | verifica di un'installazione esistente |
+| `./install.sh --patch-only` | riapplica solo UI e proxy (usato dalle path unit) |
+| `./preflight.sh` | verifiche preliminari senza modificare nulla |
+| `./upgrade.sh` | aggiornamento a una nuova versione |
+| `./upgrade.sh --check` | mostra versione installata e disponibile |
+| `./uninstall.sh` | rimozione completa (conserva i dati) |
+| `./tests/run-tests.sh` | test automatici (sintassi, checksum, patch, preflight) |
+
+## Disinstallazione
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/bitfawkes/Proxmox-Redis-Integration/main/uninstall.sh)"
+```
+
+La disinstallazione:
+
+- arresta e rimuove i servizi dell'integrazione;
+- rimuove i file UI e proxy;
+- **ripristina gli originali** di `index.html.tpl` e `API2.pm` (dai backup automatici);
+- **conserva tutti i dati Redis** (`/etc/pve-redis`, `/var/lib/pve-redis`, unit `pveredis-*`, utenti `rds-*`);
+- con `--purge` rimuove anche il codice del manager (`/opt/pve-redis-manager`), ma mai i dati delle istanze.
+
+## Verifica dell'installazione
+
+```bash
+systemctl status pve-redis-manager pve-redis-ui.path pve-redis-api2.path pve-redis-cert.path
+pvesh get /redis/instances --output-format json
+curl -sk "https://127.0.0.1:8006/" | grep pve-redis
+```
+
+Nella WebUI: **nodo pve → Redis** (tra Ceph e Replication).
+
+## Risoluzione dei problemi
+
+| Problema | Causa probabile | Soluzione |
+|---|---|---|
+| La voce Redis non compare | pveproxy non riavviato o cache browser | `systemctl restart pveproxy`, ricarica con Ctrl+Shift+R |
+| `pvesh get /redis/...` fallisce | patch API2 non applicata | `./install.sh --patch-only` |
+| Manager non parte | porta 8443 occupata o cert PVE assente | `journalctl -u pve-redis-manager -n 50` |
+| La UI si rompe dopo un aggiornamento PVE | file PVE sostituiti | le path unit riapplicano la patch; in alternativa `./install.sh --patch-only` |
+| "INCOMPATIBILE: ancora non trovata" | versione PVE non supportata | aggiornare l'integrazione o attendere una release compatibile |
+
+## Sicurezza
+
+- L'API del manager ascolta **solo su 127.0.0.1:8443** con il certificato di PVE; non va aperta nessuna porta sul firewall.
+- Il proxy Perl applica i permessi PVE reali: `Sys.Audit` in lettura, `Sys.Modify` per le mutazioni.
+- Il segreto condiviso (`/etc/pve-redis/proxy.secret`) è generato in installazione, `0640 root:www-data`.
+- Le password ACL Redis sono memorizzate **solo come hash SHA-256** (`redis-cli` è invocato con `REDISCLI_AUTH`, mai password negli argomenti).
+- Nessun segreto, token o credenziale è contenuto nel repository.
+
+## Backup e rollback
+
+- Prima di ogni patch, l'installer salva gli originali in `/opt/pve-redis-manager/var/pve-ui/*.orig`.
+- In caso di errore, `install.sh` esegue un **rollback automatico** (servizi disattivati, file creati rimossi, originali ripristinati). I dati Redis non vengono mai toccati.
+- Per il backup dei dati: copiare `/etc/pve-redis`, `/var/lib/pve-redis` e lo store del manager (`/opt/pve-redis-manager/var/store.json`).
+
+## Struttura del progetto
+
+```text
+.
+├── install.sh              # installer completo (idempotente, rollback)
+├── uninstall.sh            # rimozione con ripristino originali PVE
+├── upgrade.sh              # aggiornamento
+├── preflight.sh            # verifiche preliminari
+├── manifest/
+│   ├── compatibility.json  # versioni verificate e policy di compatibilità
+│   ├── dependencies.json   # dipendenze apt/python/perl/sistema
+│   ├── files.json          # inventario dei file installati
+│   └── checksums.sha256    # integrità del payload
+├── payload/
+│   ├── backend/            # backend Python (prm/) + CLI + requirements
+│   ├── perl/PVE/Redis.pm   # proxy API2 per pveproxy
+│   ├── gui/pve-redis.js    # estensione ExtJS della WebUI
+│   ├── services/           # unit systemd (manager + 3 path unit)
+│   └── patches/            # patch deterministiche e idempotenti
+├── tests/                  # test automatici
+└── README.md / README.en.md
+```
+
+## Aggiornamento di Proxmox VE
+
+Gli aggiornamenti di `pve-manager` possono sostituire `index.html.tpl` e `API2.pm`. Le unit `pve-redis-ui.path` e `pve-redis-api2.path` rilevano la modifica e riapplicano automaticamente le patch (verificando prima le ancore). Se una futura versione di Proxmox cambiasse la struttura interna, la patch **non verrà applicata** e il problema sarà segnalato nei log, senza compromettere il sistema.
+
+## Licenza
+
+MIT — vedi [LICENSE](LICENSE).
+
+## Autore e riconoscimenti
+
+**Autore:** bitfawkes — sviluppo dell'integrazione Redis (architettura, backend, API, interfaccia grafica e sistema di distribuzione).
+
+- **Proxmox VE** — piattaforma di virtualizzazione (© Proxmox Server Solutions GmbH): questa integrazione è un progetto indipendente che si installa su Proxmox VE.
+- **Redis** — database in-memory (licenza RSALv2/SSPLv1 a seconda della versione): le istanze sono gestite con il pacchetto Redis della distribuzione.
+- **FastAPI / Uvicorn / Pydantic** — framework del backend (MIT/BSD).
+- **ExtJS / proxmox-widget-toolkit** — componenti UI della WebUI PVE.
+- Modello di distribuzione ispirato a [Proxmox-Dark-Theme](https://github.com/shakes80/Proxmox-Dark-Theme) di shakes80.
+
+### Credits & Acknowledgements
+
+Sviluppato e mantenuto da **bitfawkes** · Repository ufficiale: [github.com/bitfawkes/Proxmox-Redis-Integration](https://github.com/bitfawkes/Proxmox-Redis-Integration)
+
+Grazie ai progetti open source sopra citati, ai loro autori e alla community Proxmox.

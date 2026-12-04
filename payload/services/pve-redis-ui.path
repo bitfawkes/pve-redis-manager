@@ -1,0 +1,8 @@
+[Unit]
+Description=Riapplica la patch UI pve-redis dopo aggiornamenti di pve-manager
+
+[Path]
+PathModified=/usr/share/pve-manager/index.html.tpl
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# prm-ui-patch — riapplica (idempotente) i componenti UI/API2 di pve-redis
+# dopo gli aggiornamenti di pve-manager. Chiamato dalle unit path
+# pve-redis-ui.path e pve-redis-api2.path.
+#
+# 1. ricopia /usr/share/pve-manager/js/pve-redis.js
+# 2. ricopia /usr/share/perl5/PVE/API2/Redis.pm
+# 3. riapplica le patch a index.html.tpl e API2.pm (verifica ancore:
+#    se mancano NON tocca nulla e segnala incompatibilità)
+# 4. riavvia pveproxy solo se qualcosa è cambiato
+set -euo pipefail
+
+PRM_HOME="${PRM_HOME:-/opt/pve-redis-manager}"
+VERSION="$(cat "$PRM_HOME/VERSION" 2>/dev/null || echo unknown)"
+UI_JS="$PRM_HOME/share/pve-redis.js"
+PERL_MOD="$PRM_HOME/share/API2/Redis.pm"
+TPL="/usr/share/pve-manager/index.html.tpl"
+API2PM="/usr/share/perl5/PVE/API2.pm"
+CHANGED=0
+
+info() { echo "[pve-redis] $*"; }
+
+if [ ! -f "$UI_JS" ]; then
+    info "ERRORE: $UI_JS non trovato (reinstallare con install.sh)"
+    exit 1
+fi
+
+if ! cmp -s "$UI_JS" /usr/share/pve-manager/js/pve-redis.js 2>/dev/null; then
+    install -m 644 "$UI_JS" /usr/share/pve-manager/js/pve-redis.js
+    info "UI ricopiata: /usr/share/pve-manager/js/pve-redis.js"
+    CHANGED=1
+fi
+if ! cmp -s "$PERL_MOD" /usr/share/perl5/PVE/API2/Redis.pm 2>/dev/null; then
+    install -m 644 "$PERL_MOD" /usr/share/perl5/PVE/API2/Redis.pm
+    info "proxy Perl ricopiato: /usr/share/perl5/PVE/API2/Redis.pm"
+    CHANGED=1
+fi
+
+out=$(python3 "$PRM_HOME/share/patches/patch-index-html.py" "$TPL" "$VERSION" \
+    "$PRM_HOME/var/pve-ui/index.html.tpl.orig" 2>&1) && {
+    info "index.html.tpl: $out"
+    case "$out" in patched*) CHANGED=1;; esac
+} || {
+    info "index.html.tpl: $out"
+    exit 2
+}
+
+out=$(python3 "$PRM_HOME/share/patches/patch-api2.pm.py" "$API2PM" \
+    "$PRM_HOME/var/pve-ui/API2.pm.orig" 2>&1) && {
+    info "API2.pm: $out"
+    case "$out" in patched*) CHANGED=1;; esac
+} || {
+    info "API2.pm: $out"
+    exit 2
+}
+
+if [ "$CHANGED" = "1" ]; then
+    # pveproxy non supporta il reload: serve il restart
+    systemctl restart pveproxy
+    info "pveproxy riavviato"
+fi
+exit 0

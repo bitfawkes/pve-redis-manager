@@ -1,0 +1,16 @@
+[Unit]
+Description=PVE Redis Manager (API HTTPS per la WebUI nativa di PVE)
+After=network-online.target pveproxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@@PRM_HOME@@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@@PRM_HOME@@/venv/bin/python -m uvicorn prm.api:app --host 127.0.0.1 --port @@MANAGER_PORT@@ --ssl-certfile /etc/pve/local/pve-ssl.pem --ssl-keyfile /etc/pve/local/pve-ssl.key
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
