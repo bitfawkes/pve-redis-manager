@@ -2,7 +2,7 @@
 
 > A complete, independent, native **Redis** integration for the **Proxmox VE** web UI.
 
-![Proxmox VE](https://img.shields.io/badge/Proxmox_VE-9.x-orange) ![Debian](https://img.shields.io/badge/Debian-13.x_(trixie)-red) ![License](https://img.shields.io/badge/License-MIT-blue) ![Version](https://img.shields.io/badge/Version-1.0.0-green)
+![Proxmox VE](https://img.shields.io/badge/Proxmox_VE-9.x-orange) ![Debian](https://img.shields.io/badge/Debian-13.x_(trixie)-red) ![License](https://img.shields.io/badge/License-MIT-blue) ![Version](https://img.shields.io/badge/Version-1.1.0-green)
 
 **Developed and maintained by bitfawkes.**
 
@@ -81,15 +81,37 @@ cd Proxmox-Redis-Integration
 
 | Command | Description |
 |---|---|
-| `./install.sh` | full installation (idempotent) |
+| `./install.sh` | install with **automatic state detection**: case A (clean install), case B (conservative upgrade), case C (already up to date: integrity verification only, no changes) |
 | `./install.sh --dry-run` | checks and plan only, no changes |
-| `./install.sh --verify` | verify an existing installation |
+| `./install.sh --verify` | verify an existing installation (read-only) |
 | `./install.sh --patch-only` | re-apply UI and proxy only (used by the path units) |
 | `./preflight.sh` | pre-install checks, no changes |
 | `./upgrade.sh` | upgrade to a new version |
 | `./upgrade.sh --check` | show installed and available version |
 | `./uninstall.sh` | complete removal (data preserved) |
 | `./tests/run-tests.sh` | automated tests (syntax, checksums, patches, preflight) |
+| `./tests/test-installer-e2e.sh` | installer E2E test in an **isolated environment** (18 checks; requires a disposable test container/VM with `--prepare-sim`) |
+
+### Cases A/B/C
+
+The installer detects the node state automatically:
+
+| Case | Detected state | Behaviour |
+|---|---|---|
+| **A** | standard Proxmox without the integration | full installation |
+| **B** | previous version or incomplete installation | conservative upgrade: data, secrets, store, instances and `pveredis-*` units are never touched |
+| **C** | integration already current and intact | integrity verification only: no changes, no unnecessary restarts |
+
+### System settings
+
+- The installer persistently sets `vm.overcommit_memory=1`
+  (`/etc/sysctl.d/99-redis-overcommit.conf`) so BGSAVE/BGREWRITEAOF/replica
+  run without warnings; the previous value is recorded and **restored by
+  the uninstaller**.
+- A detailed report is written to `$PRM_HOME/var/install-report.txt` (in
+  addition to the `/var/log/pve-redis-install.log` log).
+- The final verification includes a **persistence test**: the manager is
+  restarted and must come back active with the API responding.
 
 ## Uninstall
 
@@ -102,8 +124,9 @@ Uninstall:
 - stops and removes the integration services;
 - removes the UI and proxy files;
 - **restores the original** `index.html.tpl` and `API2.pm` (from automatic backups);
+- restores `vm.overcommit_memory` to its previous value (only if changed by the installer);
 - **preserves all Redis data** (`/etc/pve-redis`, `/var/lib/pve-redis`, `pveredis-*` units, `rds-*` users);
-- with `--purge` also removes the manager code (`/opt/pve-redis-manager`), but never the instance data.
+- with `--purge` also removes the manager code (`$PRM_HOME`), but never the instance data.
 
 ## Verifying the installation
 
@@ -135,9 +158,9 @@ In the web UI: **node pve → Redis** (between Ceph and Replication).
 
 ## Backup and rollback
 
-- Before every patch, the installer saves the originals to `/opt/pve-redis-manager/var/pve-ui/*.orig`.
-- On failure, `install.sh` performs an **automatic rollback** (services disabled, created files removed, originals restored). Redis data is never touched.
-- To back up data: copy `/etc/pve-redis`, `/var/lib/pve-redis` and the manager store (`/opt/pve-redis-manager/var/store.json`).
+- Before every patch, the installer saves the originals to `$PRM_HOME/var/pve-ui/*.orig`.
+- On failure, `install.sh` performs an **automatic rollback**: every overwritten file is restored from its backup, created files are removed, services return to their previous state, and any sysctl change is reverted. Redis data is never touched.
+- To back up data: copy `/etc/pve-redis`, `/var/lib/pve-redis` and the manager store (`$PRM_HOME/var/store.json`).
 
 ## Project structure
 
@@ -158,13 +181,21 @@ In the web UI: **node pve → Redis** (between Ceph and Replication).
 │   ├── gui/pve-redis.js    # ExtJS web UI extension
 │   ├── services/           # systemd units (manager + 3 path units)
 │   └── patches/            # deterministic, idempotent patches
-├── tests/                  # automated tests
+├── tests/                  # automated tests (run-tests.sh + installer E2E in isolated environment)
 └── README.md / README.en.md
 ```
 
 ## Proxmox VE updates
 
 `pve-manager` updates may replace `index.html.tpl` and `API2.pm`. The `pve-redis-ui.path` and `pve-redis-api2.path` units detect the change and re-apply the patches automatically (after verifying the anchors). If a future Proxmox version changes the internal structure, the patch will **not** be applied and the issue will be logged, without breaking the system.
+
+## Node reboot
+
+Redis instances start automatically again after a reboot: the manager keeps the
+`/etc/tmpfiles.d/pve-redis.conf` entry that recreates the
+`/run/pve-redis/<instance>` directories (wiped at every boot because `/run` is
+a tmpfs), which the `pveredis-*` units need for namespace setup. The entry is
+synchronized at every manager startup and on every instance create/delete.
 
 ## License
 

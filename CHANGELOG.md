@@ -2,6 +2,46 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.1.0] - 2026-12-04
+
+Distribuzione, installer e persistenza delle istanze dopo il riavvio:
+
+- Fix backend (emerso dal test di riavvio obbligatorio): le istanze Redis non
+  ripartivano dopo un riavvio del nodo perché `/run` viene cancellato e
+  systemd falliva il setup del namespace (226/NAMESPACE) sulle directory
+  `ReadWritePaths`. Aggiunta la voce `/etc/tmpfiles.d/pve-redis.conf`
+  gestita dal manager (sincronizzata a startup, creazione ed eliminazione
+  delle istanze): `/run/pve-redis/<istanza>` viene ricreato a ogni avvio.
+- Installer con **rilevamento automatico dello stato**: caso A (installazione
+  pulita), caso B (aggiornamento conservativo di versioni precedenti o
+  installazioni incomplete: dati, segreti, store, istanze e unit
+  `pveredis-*` mai toccati), caso C (già aggiornato: solo verifica di
+  integrità, nessuna modifica e nessun riavvio).
+- Rollback rafforzato: journal completo con **backup dei file sovrascritti**
+  (ripristino esatto in caso di errore), stato enable dei servizi
+  precedente conservato, copia del backend in **staging atomico** (nessuna
+  finestra senza backend durante l'aggiornamento).
+- `vm.overcommit_memory=1` applicato in installazione (BGSAVE/BGREWRITEAOF/
+  replica senza warning), persistente e **ripristinato dall'uninstaller**
+  (stato in `/etc/pve-redis/sysctl-overcommit.prev`).
+- Preflight esteso: architettura x86_64 e Debian 13/trixie verificate
+  (interruzione prima di qualsiasi modifica se non verificate).
+- Verifica finale con **test di persistenza** (riavvio del manager e
+  controllo di riattivazione), report dettagliato in
+  `$PRM_HOME/var/install-report.txt`.
+- Uninstaller sincronizzato: arresto esplicito di tutte le unit, ripristino
+  sysctl, conservazione integrale dei dati Redis.
+- Nuovo test E2E dell'installer in ambiente isolato
+  (`tests/test-installer-e2e.sh`): 18 verifiche (installazione pulita,
+  ripetuta, upgrade, checksum corrotto, servizi, Redis, API, auth,
+  permessi, persistenza, disinstallazione, ripristino originali,
+  conservazione dati, assenza orfani, modalità standalone curl|bash).
+- Fix emerso dai test isolati: `umask 077` non più attivo per il resto
+  dell'installazione e `/etc/pve-redis` creato esplicitamente 0755 (in
+  un'installazione pulita la directory nasceva 0700 e le istanze Redis
+  non potevano leggere la propria configurazione).
+- Rimozione dal repository di un artefatto di archivio non valido.
+
 ## [1.0.3] - 2026-12-05
 
 Fase 4 — fix delle anomalie dell'audit forense:

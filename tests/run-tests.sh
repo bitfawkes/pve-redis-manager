@@ -19,7 +19,8 @@ ko()  { FAIL=$((FAIL + 1)); echo "  [FAIL] $1"; }
 
 echo "=== 1. sintassi bash ==="
 for f in install.sh uninstall.sh upgrade.sh preflight.sh \
-         payload/backend/bin/prm-ui-patch tools/gen-checksums.sh; do
+         payload/backend/bin/prm-ui-patch tools/gen-checksums.sh \
+         tests/test-installer-e2e.sh; do
     if bash -n "$f" 2>/dev/null; then ok "bash -n $f"; else ko "bash -n $f"; fi
 done
 
