@@ -11,6 +11,7 @@ NON tocca l'istanza di produzione 'cache-test' né il firewall PVE reale.
 Le istanze vengono SEMPRE rimosse a fine test (anche in caso di errore).
 """
 import json
+import glob
 import os
 import re
 import shutil
@@ -60,6 +61,9 @@ def cleanup():
                 print(f"[cleanup] istanza '{n}' rimossa")
             except Exception as e:
                 print(f"[cleanup] '{n}': {e}")
+        # rollback-copy lasciate dai restore in loco
+        for d in glob.glob(f"/var/lib/pve-redis/{n}.restore-bak-*"):
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def cli(port, pw, *args):
