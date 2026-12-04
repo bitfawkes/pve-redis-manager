@@ -52,6 +52,14 @@ def step(name, fn):
         raise
 
 
+def cleanup_artifacts():
+    """Rimuove le rollback-copy lasciate dai restore in loco (artefatti E2E)."""
+    for n in NAMES:
+        for d in glob.glob(f"/var/lib/pve-redis/{n}.restore-bak-*"):
+            shutil.rmtree(d, ignore_errors=True)
+            print(f"[cleanup] artefatto rimosso: {d}")
+
+
 def cleanup():
     st = get_store()
     for n in NAMES:
@@ -61,9 +69,7 @@ def cleanup():
                 print(f"[cleanup] istanza '{n}' rimossa")
             except Exception as e:
                 print(f"[cleanup] '{n}': {e}")
-        # rollback-copy lasciate dai restore in loco
-        for d in glob.glob(f"/var/lib/pve-redis/{n}.restore-bak-*"):
-            shutil.rmtree(d, ignore_errors=True)
+    cleanup_artifacts()
 
 
 def cli(port, pw, *args):
@@ -289,6 +295,7 @@ def main():
         assert not any(n in get_store().data["instances"] for n in NAMES)
         assert not os.path.isdir("/etc/pve-redis/e2e-phase3-a")
         assert not os.path.isdir("/etc/pve-redis/e2e-phase3-b")
+        cleanup_artifacts()
 
         print("\n=== E2E FASE 3 COMPLETATO: %d/%d PASS ===" %
               (sum(1 for _, ok, _ in results if ok), len(results)))
