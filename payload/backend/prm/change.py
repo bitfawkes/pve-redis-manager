@@ -246,10 +246,11 @@ def _hot_apply(inst, old_text, new_text):
 
     def cli_set(name, value):
         cmd = ["redis-cli", "-p", str(inst["port"])]
-        if pw and name != "requirepass":
-            cmd += ["-a", pw]
         cmd += ["CONFIG", "SET", name, value]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        env = dict(os.environ)
+        if pw:
+            env["REDISCLI_AUTH"] = pw
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
         ok = r.returncode == 0 and (r.stdout or "").strip() == "OK"
         return ok, (r.stderr + r.stdout).strip()
 

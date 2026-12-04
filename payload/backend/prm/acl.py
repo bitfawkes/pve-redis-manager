@@ -175,8 +175,7 @@ def effective_users(name):
         parts = line.split()
         if len(parts) >= 2:
             out.append({"name": parts[1],
-                        "status": parts[2] if len(parts) > 2 else "on",
-                        "raw": line})
+                        "status": parts[2] if len(parts) > 2 else "on"})
     return out
 
 

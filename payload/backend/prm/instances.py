@@ -210,6 +210,8 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
     if not port:
         port = next_free_port()
     port = int(port)
+    if port < 1 or port > 65535:
+        _err("porta fuori intervallo")
     if not _port_free(port):
         _err(f"porta {port} già in uso")
     for other, i in st.data["instances"].items():
@@ -234,7 +236,16 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
         os.makedirs(d, exist_ok=True, mode=0o750)
         shutil.chown(d, user=user, group=user)
 
-    bind = spec.get("bind", paths.DEFAULT_REDIS_BIND)
+    bind = str(spec.get("bind", paths.DEFAULT_REDIS_BIND))
+    if "\n" in bind or "\r" in bind:
+        _err("bind non valido")
+    try:
+        socket.inet_pton(socket.AF_INET, bind)
+    except OSError:
+        try:
+            socket.inet_pton(socket.AF_INET6, bind)
+        except OSError:
+            _err("bind deve essere un indirizzo IP")
     conf_text = BASE_CONF_TEMPLATE.format(
         name=name, bind=bind, port=port, conf_dir=conf_dir,
         run_dir=run_dir, log_dir=log_dir, data_dir=data_dir)
@@ -248,6 +259,20 @@ def create_instance(spec, start=True, enable=True, apply_profile=None):
         f.write("user default on nopass ~* &* +@all\n")
 
     resources = spec.get("resources") or {}
+    if not isinstance(resources, dict):
+        _err("risorse non valide")
+    if "memory_max" in resources:
+        mem = str(resources["memory_max"])
+        if not re.fullmatch(r'[1-9][0-9]*(?:[KMGTP]|[KMG]i)?B?', mem):
+            _err("memory_max non valido")
+    if "cpu_quota" in resources:
+        cpu = int(resources["cpu_quota"])
+        if cpu < 1 or cpu > 6400:
+            _err("cpu_quota fuori intervallo")
+    if "io_weight" in resources:
+        io = int(resources["io_weight"])
+        if io < 1 or io > 10000:
+            _err("io_weight fuori intervallo")
     unit_path = os.path.join(paths.SYS_UNIT_DIR, _unit_name(name))
     _write_unit(name, unit_path, binary, conf_path, user, data_dir, log_dir,
                 run_dir, resources)
@@ -314,17 +339,47 @@ def update_instance(name, patch):
         if k in protected or v is None:
             continue
         if k == "resources":
-            inst.setdefault("resources", {}).update(v)
+            if not isinstance(v, dict):
+                _err("risorse non valide")
+            cur_resources = inst.setdefault("resources", {})
+            if "memory_max" in v:
+                mem = str(v["memory_max"])
+                if not re.fullmatch(r'[1-9][0-9]*(?:[KMGTP]|[KMG]i)?B?', mem):
+                    _err("memory_max non valido")
+            if "cpu_quota" in v:
+                cpu = int(v["cpu_quota"])
+                if cpu < 1 or cpu > 6400:
+                    _err("cpu_quota fuori intervallo")
+            if "io_weight" in v:
+                io = int(v["io_weight"])
+                if io < 1 or io > 10000:
+                    _err("io_weight fuori intervallo")
+            cur_resources.update(v)
             requires_rewrite = True
         elif k == "port":
             v = int(v)
+            if v < 1 or v > 65535:
+                _err("porta fuori intervallo")
+            for other, other_inst in st.data["instances"].items():
+                if other != name and int(other_inst.get("port", 0)) == v:
+                    _err(f"porta {v} già assegnata all'istanza '{other}'")
             if not _port_free(v):
                 _err(f"porta {v} in uso")
             inst[k] = v
             bind_changed = True
             requires_rewrite = True
         elif k == "bind":
-            inst[k] = str(v)
+            bind = str(v)
+            if "\n" in bind or "\r" in bind:
+                _err("bind non valido")
+            try:
+                socket.inet_pton(socket.AF_INET, bind)
+            except OSError:
+                try:
+                    socket.inet_pton(socket.AF_INET6, bind)
+                except OSError:
+                    _err("bind deve essere un indirizzo IP")
+            inst[k] = bind
             bind_changed = True
         elif k == "binary":
             if not os.access(str(v), os.X_OK):

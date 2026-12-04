@@ -25,7 +25,7 @@ from . import profiles as profmod
 from . import updates as updmod
 from . import validate
 from . import workloads as wlmod
-from .redisconf import RedisConf
+from .redisconf import RedisConf, normalize_redis_value
 from .storage import get_store
 
 @asynccontextmanager
@@ -100,6 +100,8 @@ def require_admin(p=Depends(require_auth)):
     return p
 
 
+
+
 def config_view(name):
     inst = instmod.get_instance(name)
     with open(inst["conf_path"]) as f:
@@ -147,9 +149,13 @@ def config_view(name):
             f"{k} {v}" for k, v in active.items()))
         comparison["active_vs_disk"] = {
             "only_active": [k for k in active if not disk_conf.has(k)],
-            "different": [{"name": k, "active": v, "disk": disk_conf.get(k)}
+            "different": [{"name": k, "active": v, "disk": disk_conf.get(k),
+                            "normalized_active": normalize_redis_value(k, v),
+                            "normalized_disk": normalize_redis_value(k, disk_conf.get(k))}
                           for k, v in active.items()
-                          if disk_conf.has(k) and str(disk_conf.get(k)) != str(v)],
+                          if disk_conf.has(k)
+                          and normalize_redis_value(k, disk_conf.get(k))
+                          != normalize_redis_value(k, v)],
         }
 
     return {

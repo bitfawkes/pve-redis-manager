@@ -12,6 +12,40 @@ TOKEN_RE = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_-]*$')
 NAME_RE = re.compile(r'^\s*([a-zA-Z][a-zA-Z0-9_-]*)\b')
 
 
+def normalize_redis_value(name, value):
+    """Normalizza rappresentazioni equivalenti per confronti runtime/disco."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    size_match = re.fullmatch(
+        r'([0-9]+(?:\.[0-9]+)?)(b|kb|mb|gb|tb|k|m|g|t|kib|mib|gib|tib)',
+        text, re.I)
+    if size_match:
+        amount = float(size_match.group(1))
+        unit = size_match.group(2).lower()
+        base = 1024
+        if unit.startswith("k"):
+            exp = 1
+        elif unit.startswith("m"):
+            exp = 2
+        elif unit.startswith("g"):
+            exp = 3
+        elif unit.startswith("t"):
+            exp = 4
+        else:
+            exp = 0
+        return str(int(amount * (base ** exp)))
+    if name in ("maxmemory", "repl-backlog-size", "proto-max-bulk-len",
+                "client-query-buffer-limit", "active-defrag-ignore-bytes"):
+        if re.fullmatch(r'[0-9]+', text):
+            return str(int(text))
+    if text.lower() in ("yes", "on", "true", "1"):
+        return "yes"
+    if text.lower() in ("no", "off", "false", "0"):
+        return "no"
+    return text
+
+
 class ConfParseError(Exception):
     def __init__(self, line_no, msg):
         super().__init__(f"riga {line_no}: {msg}")

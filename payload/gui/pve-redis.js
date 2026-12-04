@@ -2921,10 +2921,30 @@ Ext.define('PVE.redis.CardWorkloads', {
                                             value: JSON.stringify(d, null, 2),
                                             fieldStyle: 'font-family: ' +
                                                 'monospace;' }],
-                                  buttons: [{ text: gettext('Chiudi'),
-                                              handler: function() {
-                                                  w.close();
-                                              } }],
+                                  buttons: [
+                                      { text: gettext('Applica'), iconCls: 'fa fa-check',
+                                        handler: function() {
+                                            PVE.redis.API.post('/workloads/network-policy/apply')
+                                                .then(function(r) {
+                                                    var failures = r.filter(function(x) {
+                                                        return x.applied === false;
+                                                    });
+                                                    w.down('textarea').setValue(
+                                                        JSON.stringify(r, null, 2));
+                                                    if (failures.length) {
+                                                        Ext.Msg.alert(gettext('Errore'),
+                                                            gettext('Una o più policy non sono state applicate.'));
+                                                    } else {
+                                                        Ext.Msg.alert(gettext('Completato'),
+                                                            gettext('Policy di rete applicate.'));
+                                                    }
+                                                }).catch(function(e) {
+                                                    Ext.Msg.alert(gettext('Errore'), e.message);
+                                                });
+                                        } },
+                                      { text: gettext('Chiudi'),
+                                        handler: function() { w.close(); } },
+                                  ],
                               });
                               w.show();
                           }).catch(function(e) {

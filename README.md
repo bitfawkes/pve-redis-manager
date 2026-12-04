@@ -36,7 +36,7 @@ pveproxy (porta 8006)
       │  segreto condiviso /etc/pve-redis/proxy.secret
       ▼
 pve-redis-manager (FastAPI + uvicorn, SOLO 127.0.0.1:8443, cert PVE)
-      │  /opt/pve-redis-manager  (backend Python, store JSON, metriche SQLite)
+      │  /opt/pve-redis-manager o /root/pve-redis-manager rilevato  (backend Python, store JSON, metriche SQLite)
       ▼
 Istanze Redis (systemd pveredis-<nome>.service, utenti rds-<nome>, ACL SHA-256)
 ```

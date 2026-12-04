@@ -12,7 +12,13 @@
 # ============================================================================
 set -euo pipefail
 
-PRM_HOME="${PRM_HOME:-/opt/pve-redis-manager}"
+if [ -n "${PRM_HOME:-}" ]; then
+    :
+elif [ -d /root/pve-redis-manager ]; then
+    PRM_HOME="/root/pve-redis-manager"
+else
+    PRM_HOME="/opt/pve-redis-manager"
+fi
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 MODE="${1:-upgrade}"
 

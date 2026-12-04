@@ -136,8 +136,19 @@ def verify_pve_token(token, settings=None):
     st = get_store()
     s = settings or st.data.get("settings", {})
     host, port = s.get("pve_host", "127.0.0.1"), s.get("pve_port", 8006)
-    url = f"https://{host}:{port}/api2/json/version"
-    req = urllib.request.Request(url, headers={"Authorization": token})
+    if not token.startswith("PVEAPIToken="):
+        return None
+    try:
+        credential = token[len("PVEAPIToken="):]
+        userid_token, _secret = credential.rsplit("=", 1)
+        username = userid_token.split("!", 1)[0]
+    except Exception:
+        return None
+    if not username or "@" not in username:
+        return None
+
+    perms_url = f"https://{host}:{port}/api2/json/access/permissions"
+    req = urllib.request.Request(perms_url, headers={"Authorization": token})
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -145,11 +156,20 @@ def verify_pve_token(token, settings=None):
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read())
-                if data.get("data"):
-                    return {"token": token, "username": token.split("=")[1]
-                            .split("!")[0] if "!" in token else "pve-token",
-                            "role": "admin", "auth": "pve-token",
-                            "proxmox": data["data"]}
+                perms = data.get("data")
+                if not isinstance(perms, dict):
+                    return None
+                root_perms = perms.get("/", {})
+                is_audit = root_perms.get("Sys.Audit") == 1
+                is_modify = root_perms.get("Sys.Modify") == 1
+                if not is_audit and not is_modify:
+                    return None
+                return {"token": "", "username": username,
+                        "role": "admin" if is_modify else "viewer",
+                        "auth": "pve-token",
+                        "proxmox": {"authenticated": True,
+                                    "Sys.Audit": is_audit,
+                                    "Sys.Modify": is_modify}}
     except Exception:
         pass
     return None
@@ -205,8 +225,25 @@ def login_pve_ticket(ticket):
     if not username:
         return None
     st = get_store()
-    admins = st.data.get("settings", {}).get("sso_admin_users") or []
-    role = "admin" if username == "root@pam" or username in admins else "viewer"
+    s = st.data.get("settings", {})
+    host, port = s.get("pve_host", "127.0.0.1"), s.get("pve_port", 8006)
+    url = f"https://{host}:{port}/api2/json/access/permissions"
+    req = urllib.request.Request(url, headers={"Cookie": f"PVEAuthCookie={ticket}"})
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    role = "viewer"
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read()).get("data")
+                root_perms = data.get("/", {}) if isinstance(data, dict) else {}
+                if root_perms.get("Sys.Modify") == 1:
+                    role = "admin"
+                elif root_perms.get("Sys.Audit") != 1:
+                    return None
+    except Exception:
+        return None
     return {"token": make_jwt(username, role), "username": username,
             "role": role, "auth": "pve-ticket"}
 

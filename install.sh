@@ -15,7 +15,13 @@
 set -euo pipefail
 
 # --- variabili di ambiente sovrascrivibili ---------------------------------
-PRM_HOME="${PRM_HOME:-/opt/pve-redis-manager}"
+if [ -n "${PRM_HOME:-}" ]; then
+    :
+elif [ -d /root/pve-redis-manager ]; then
+    PRM_HOME="/root/pve-redis-manager"
+else
+    PRM_HOME="/opt/pve-redis-manager"
+fi
 MANAGER_PORT="${MANAGER_PORT:-8443}"
 PRM_REPO_URL="${PRM_REPO_URL:-https://codeload.github.com/bitfawkes/Proxmox-Redis-Integration/tar.gz/refs/heads}"
 PRM_BRANCH="${PRM_BRANCH:-main}"

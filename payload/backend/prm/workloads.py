@@ -3,6 +3,7 @@ ACL individuali, pattern chiave, comandi, limiti e policy di rete.
 
 La GUI non inventa nulla: le VM/CT sono lette dall'API Proxmox (pvesh).
 """
+import copy
 import json
 import subprocess
 
@@ -119,11 +120,9 @@ def set_workload(vmid, spec):
         "net_policy": spec.get("net_policy", cur.get("net_policy", "allow")),
         "updated": _now(),
     }
-    bindings[vmid] = binding
-    st.save()
-    st.log_event("info", f"workload {vmid} associato a '{inst_name}' "
-                         f"come utente ACL '{username}'")
-    # applicazione immediata degli ACL (il binding è dinamico)
+    old_binding = copy.deepcopy(bindings.get(vmid))
+    inst_record = st.data["instances"][inst_name]
+    old_acl_users = copy.deepcopy(inst_record.get("acl_users", []))
     try:
         acl_spec = {
             "name": username, "on": True,
@@ -133,9 +132,25 @@ def set_workload(vmid, spec):
         if acl_pw:
             acl_spec["password"] = acl_pw
         aclmod.upsert_user(inst_name, acl_spec)
-        aclmod.apply_acl(inst_name)
+        applied = aclmod.apply_acl(inst_name)
     except Exception as e:
-        raise RuntimeError(f"binding salvato ma applicazione ACL fallita: {e}")
+        inst_record["acl_users"] = old_acl_users
+        st.save()
+        try:
+            aclmod.write_acl_file(inst_name)
+            aclmod.apply_acl(inst_name)
+        except Exception:
+            pass
+        if old_binding is None:
+            bindings.pop(vmid, None)
+        else:
+            bindings[vmid] = old_binding
+        st.save()
+        raise RuntimeError(f"binding non applicato: {e}")
+    bindings[vmid] = binding
+    st.save()
+    st.log_event("info", f"workload {vmid} associato a '{inst_name}' "
+                         f"come utente ACL '{username}'")
     return binding
 
 
@@ -145,13 +160,24 @@ def unset_workload(vmid):
     bindings = st.data.get("workloads", {})
     if vmid not in bindings:
         raise RuntimeError(f"nessun binding per VM/CT {vmid}")
-    b = bindings.pop(vmid)
-    st.save()
+    b = bindings[vmid]
+    inst_record = st.data["instances"].get(b["instance"])
+    old_acl_users = copy.deepcopy(inst_record.get("acl_users", [])) if inst_record else []
     try:
         aclmod.delete_user(b["instance"], b["username"])
         aclmod.apply_acl(b["instance"])
     except Exception as e:
-        raise RuntimeError(f"binding rimosso ma pulizia ACL fallita: {e}")
+        if inst_record is not None:
+            inst_record["acl_users"] = old_acl_users
+            st.save()
+            try:
+                aclmod.write_acl_file(b["instance"])
+                aclmod.apply_acl(b["instance"])
+            except Exception:
+                pass
+        raise RuntimeError(f"binding mantenuto: revoca ACL fallita: {e}")
+    bindings.pop(vmid)
+    st.save()
     st.log_event("warning", f"workload {vmid} scollegato da '{b['instance']}'")
     return True
 
@@ -208,16 +234,49 @@ def plan_network_policy():
 def apply_network_policy():
     """Scrive le regole firewall PVE pianificate (con destinazione esplicita)."""
     rules = plan_network_policy()
+    failures = []
     for rule in rules:
-        subprocess.run([PVESH, "create",
-                        f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
-                        "/firewall/rules",
-                        "--action", "ACCEPT", "--proto", "tcp",
-                        "--dport", str(rule["dport"]),
-                        "--dest", rule["dest"],
-                        "--comment", rule["comment"]],
-                       capture_output=True, text=True)
-        rule["applied"] = True
+        r = subprocess.run([PVESH, "create",
+                            f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
+                            "/firewall/rules",
+                            "--action", "ACCEPT", "--proto", "tcp",
+                            "--dport", str(rule["dport"]),
+                            "--dest", rule["dest"],
+                            "--comment", rule["comment"]],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            rule["applied"] = False
+            rule["error"] = r.stderr.strip() or r.stdout.strip() or "pvesh create fallito"
+            failures.append(rule)
+            continue
+        check = subprocess.run([PVESH, "get",
+                                f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
+                                "/firewall/rules",
+                                "--output-format", "json"],
+                               capture_output=True, text=True)
+        if check.returncode != 0:
+            rule["applied"] = False
+            rule["error"] = "regola creata ma verifica non disponibile"
+            failures.append(rule)
+            continue
+        try:
+            existing = json.loads(check.stdout)
+        except Exception:
+            existing = []
+        found = any(
+            str(x.get("dport")) == str(rule["dport"])
+            and str(x.get("dest", "")) == str(rule["dest"])
+            and str(x.get("action", "")).upper() == "ACCEPT"
+            for x in existing if isinstance(x, dict)
+        )
+        rule["applied"] = found
+        if not found:
+            rule["error"] = "regola non trovata dopo la creazione"
+            failures.append(rule)
+    if failures:
+        raise RuntimeError("applicazione firewall parziale o fallita: " +
+                           "; ".join(f"{f['vmid']}: {f.get('error', 'errore')}"
+                                     for f in failures))
     return rules
 
 

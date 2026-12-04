@@ -78,10 +78,11 @@ def free_port(prefer=0):
 
 def _cli(port, *args, password=None, timeout=10):
     cmd = ["redis-cli", "-p", str(port)]
-    if password:
-        cmd += ["-a", password]
     cmd += list(args)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    env = dict(os.environ)
+    if password:
+        env["REDISCLI_AUTH"] = password
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def calibrate(binary):

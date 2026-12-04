@@ -78,7 +78,13 @@ systemctl is-active pveproxy >/dev/null 2>&1 || fail "pveproxy non attivo"
 ok "pveproxy attivo (porta 8006)"
 
 # 8. stato installazione esistente
-PRM_HOME="${PRM_HOME:-/opt/pve-redis-manager}"
+if [ -n "${PRM_HOME:-}" ]; then
+    :
+elif [ -d /root/pve-redis-manager ]; then
+    PRM_HOME="/root/pve-redis-manager"
+else
+    PRM_HOME="/opt/pve-redis-manager"
+fi
 if [ -d "$PRM_HOME" ]; then
     if [ -f "$PRM_HOME/VERSION" ]; then
         warn "installazione esistente rilevata ($(cat "$PRM_HOME/VERSION")): verrà aggiornata in modo idempotente"

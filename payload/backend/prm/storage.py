@@ -60,7 +60,13 @@ class Store:
                         self.data.setdefault(k, v)
                 else:
                     self.data = json.loads(json.dumps(DEFAULT_STATE))
-                    self.save()
+                    tmp = self.path + ".tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(self.data, f, indent=2, sort_keys=True)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, self.path)
+                    os.chmod(self.path, 0o600)
         self._locked(_do)
 
     def save(self):

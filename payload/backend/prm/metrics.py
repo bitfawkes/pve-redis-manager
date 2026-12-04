@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 
 from . import instances as instmod
 from . import paths
@@ -22,11 +23,15 @@ _thread = None
 _last_cpu = {}           # nome -> (ts, CPUUsageNSec)
 
 
+@contextmanager
 def _conn():
     paths.ensure_dirs()
     c = sqlite3.connect(DB, timeout=10)
-    c.execute("PRAGMA journal_mode=WAL")
-    return c
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        yield c
+    finally:
+        c.close()
 
 
 def init_db():
@@ -207,6 +212,7 @@ def query(name, timeframe="hour"):
 def overview():
     """Ultimo campione per ogni istanza (dashboard)."""
     init_db()
+    active_names = set(instmod.list_instances().keys())
     with _conn() as c:
         rows = c.execute(
             """SELECT s.instance, s.ts, s.cpu, s.mem, s.clients, s.ops,
@@ -218,4 +224,4 @@ def overview():
                ORDER BY s.instance""").fetchall()
     return [{"name": r[0], "time": r[1], "cpu": r[2], "mem": r[3],
              "clients": r[4], "ops": r[5], "cmds": r[6], "keys": r[7]}
-            for r in rows]
+            for r in rows if r[0] in active_names]
