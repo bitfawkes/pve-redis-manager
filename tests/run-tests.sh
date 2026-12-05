@@ -21,7 +21,7 @@ echo "=== 1. sintassi bash ==="
 for f in install.sh uninstall.sh upgrade.sh preflight.sh \
          payload/backend/bin/prm-ui-patch tools/gen-checksums.sh \
          tests/test-installer-e2e.sh tests/dr_isolated.sh \
-         tests/net_isolated.sh; do
+         tests/net_isolated.sh tests/test_release_1.4.0.sh; do
     if bash -n "$f" 2>/dev/null; then ok "bash -n $f"; else ko "bash -n $f"; fi
 done
 
@@ -138,6 +138,17 @@ if [ "${PRM_DR_ISOLATED:-0}" = "1" ]; then
     fi
 else
     echo "  [skip] DR isolato non richiesto (PRM_DR_ISOLATED=1 per eseguirlo)"
+fi
+
+echo "=== 6b. release 1.4.0 (install/upgrade/rollback/uninstall isolati) ==="
+if [ "${PRM_RELEASE_TESTS:-1}" = "1" ]; then
+    if out="$(bash tests/test_release_1.4.0.sh 2>&1)"; then
+        ok "release 1.4.0 ($(echo "$out" | sed -n 's/.*RISULTATO RELEASE: \(.*\)/\1/p'))"
+    else
+        ko "release 1.4.0 (eseguire tests/test_release_1.4.0.sh -v)"
+    fi
+else
+    echo "  [skip] test di release disattivati (PRM_RELEASE_TESTS=0)"
 fi
 
 echo "=== 7. Rete isolata VM/LXC (solo con PRM_NET_ISOLATED=1) ==="
