@@ -21,7 +21,8 @@ echo "=== 1. sintassi bash ==="
 for f in install.sh uninstall.sh upgrade.sh preflight.sh \
          payload/backend/bin/prm-ui-patch tools/gen-checksums.sh \
          tests/test-installer-e2e.sh tests/dr_isolated.sh \
-         tests/net_isolated.sh tests/test_release_1.4.0.sh; do
+         tests/net_isolated.sh tests/test_release_1.4.0.sh \
+         tests/test_readonly_modes.sh tools/pre-upgrade-backup.sh; do
     if bash -n "$f" 2>/dev/null; then ok "bash -n $f"; else ko "bash -n $f"; fi
 done
 
@@ -39,6 +40,13 @@ if [ -e payload/backend/var/store.json ] || [ -e payload/backend/var/store.json.
     ko "artefatti di test nel payload (payload/backend/var)"
 else
     ok "payload pulito (nessun store di test)"
+fi
+
+echo "=== 3a. modalità read-only (nessuna scrittura) ==="
+if out="$(bash tests/test_readonly_modes.sh 2>&1)"; then
+    ok "read-only ($(echo "$out" | sed -n 's/.*RISULTATO READ-ONLY: \(.*\)/\1/p'))"
+else
+    ko "read-only (eseguire tests/test_readonly_modes.sh)"
 fi
 
 echo "=== 3. integrità checksum ==="
