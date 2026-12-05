@@ -46,6 +46,13 @@ def cmd_instance(args):
                 s = I.status(name)
                 out.append({**i, "status": s["active"], "live": s["info"]})
             _out(out)
+        elif args.action == "persistence":
+            from . import health as H
+            from . import profiles as P
+            _out({"conformance": P.check_profile_conformance(args.name),
+                  "health": H.check(args.name)})
+        elif args.action == "latency":
+            _out(I.latency_histogram(args.name))
         elif args.action == "create":
             spec = {"name": args.name, "port": args.port, "bind": args.bind,
                     "apply_profile": args.profile,
@@ -90,11 +97,12 @@ def cmd_config(args):
     from . import instances as I
     from .redisconf import RedisConf
     try:
-        inst = I.get_instance(args.instance)
         if args.action == "show":
+            inst = I.get_instance(args.instance)
             with open(inst["conf_path"]) as f:
                 print(f.read())
         elif args.action == "set":
+            inst = I.get_instance(args.instance)
             with open(inst["conf_path"]) as f:
                 conf = RedisConf(text=f.read())
             for k, v in args.set:
@@ -112,6 +120,7 @@ def cmd_config(args):
         elif args.action == "list":
             _out(C.list_changes(args.instance))
         elif args.action == "validate":
+            inst = I.get_instance(args.instance)
             with open(inst["conf_path"]) as f:
                 text = f.read()
             from . import validate
@@ -164,21 +173,47 @@ def cmd_backup(args):
         elif args.action == "create":
             _out(B.create_backup(args.instance, mode=args.mode,
                                  comment=args.comment or ""))
+        elif args.action == "run":
+            _out(B.run_backup_once(args.instance, mode=args.mode,
+                                   comment=args.comment or "timer"))
+        elif args.action == "policy":
+            if args.policy_action == "show":
+                _out(B.get_backup_policy(args.instance))
+            else:
+                spec = {"enabled": args.policy_action == "enable"}
+                if args.frequency:
+                    spec["frequency"] = args.frequency
+                if args.policy_mode:
+                    spec["mode"] = args.policy_mode
+                if args.keep is not None:
+                    spec["keep"] = args.keep
+                _out(B.set_backup_policy(args.instance, spec))
+        elif args.action == "last":
+            _out(B.read_last_backup())
         elif args.action == "verify":
-            _out(B.verify_backup(args.instance, args.backup))
+            _out(B.verify_backup(args.instance, _bid(args)))
         elif args.action == "preview":
-            _out(B.preview_restore(args.instance, args.backup,
+            _out(B.preview_restore(args.instance, _bid(args),
                                    target=args.target))
         elif args.action == "restore":
-            _out(B.restore_backup(args.instance, args.backup,
+            _out(B.restore_backup(args.instance, _bid(args),
                                   target=args.target, confirm=args.confirm))
         elif args.action == "delete":
-            _out(B.delete_backup(args.instance, args.backup))
+            _out(B.delete_backup(args.instance, _bid(args)))
         elif args.action == "repair":
-            _out(B.repair_backup(args.instance, args.backup,
+            _out(B.repair_backup(args.instance, _bid(args),
                                  confirm=args.confirm))
     except Exception as e:
         _out({"error": str(e)})
+        raise SystemExit(1)
+
+
+def _bid(args):
+    """Id backup: posizionale o opzione --backup."""
+    bid = getattr(args, "backup", None) or getattr(args, "backup_id", None)
+    if not bid:
+        raise RuntimeError("specificare l'id del backup (posizionale o --backup)")
+    return bid
 
 
 def build_parser():
@@ -197,7 +232,8 @@ def build_parser():
                                        "start", "stop", "restart", "enable",
                                        "disable", "status", "logs", "show",
                                        "auth-migrate", "orphans",
-                                       "cleanup-orphan"])
+                                       "cleanup-orphan", "persistence",
+                                       "latency"])
     ip.add_argument("name", nargs="?")
     ip.add_argument("--port", type=int)
     ip.add_argument("--bind")
@@ -249,14 +285,23 @@ def build_parser():
     sp2.set_defaults(fn=cmd_serve)
 
     bp = sub.add_parser("backup")
-    bp.add_argument("action", choices=["list", "create", "verify", "preview",
-                                       "restore", "delete", "repair"])
+    bp.add_argument("action", choices=["list", "create", "run", "policy",
+                                       "last", "verify", "preview", "restore",
+                                       "delete", "repair"])
     bp.add_argument("instance", nargs="?")
-    bp.add_argument("--backup", dest="backup")
+    bp.add_argument("backup", nargs="?", help="id del backup (posizionale)")
+    bp.add_argument("--backup", dest="backup_id")
     bp.add_argument("--mode", default="full", choices=["full", "rdb", "aof"])
     bp.add_argument("--comment")
     bp.add_argument("--target")
     bp.add_argument("--confirm", action="store_true")
+    bp.add_argument("--policy-action", dest="policy_action",
+                    choices=["show", "enable", "disable"])
+    bp.add_argument("--frequency",
+                    choices=["hourly", "daily", "weekly"])
+    bp.add_argument("--policy-mode", dest="policy_mode",
+                    choices=["full", "rdb", "aof"])
+    bp.add_argument("--keep", type=int)
     bp.set_defaults(fn=cmd_backup)
     return p
 

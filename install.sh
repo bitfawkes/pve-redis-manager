@@ -532,6 +532,21 @@ case "$MODE" in
             fi
         fi
         info "stato rilevato: $INSTALL_CASE (A=fresh, B=upgrade/repair, C=current)"
+        if [ "$INSTALL_CASE" = "upgrade" ] || [ "$INSTALL_CASE" = "repair" ]; then
+            # fix 1.2.0: LAST_BACKUP obsoleto (puntava a directory di rollback
+            # del deploy, non a un backup istanza) viene scartato: il puntatore
+            # è ora gestito esclusivamente dal modulo backup del manager.
+            if [ -f "$PRM_HOME/var/LAST_BACKUP" ]; then
+                rel="$(cat "$PRM_HOME/var/LAST_BACKUP" 2>/dev/null || true)"
+                case "$rel" in
+                    backups/*/*)
+                        [ -d "$PRM_HOME/var/$rel" ] || { info "LAST_BACKUP obsoleto ($rel): rimosso"; rm -f "$PRM_HOME/var/LAST_BACKUP"; } ;;
+                    *)
+                        info "LAST_BACKUP non valido ($rel): rimosso"
+                        rm -f "$PRM_HOME/var/LAST_BACKUP" ;;
+                esac
+            fi
+        fi
         if [ "$INSTALL_CASE" = "current" ]; then
             info "integrazione già aggiornata ($(cat "$PRM_HOME/VERSION")): solo verifica di integrità"
             step_sysctl

@@ -50,6 +50,16 @@ rm -f /etc/systemd/system/pve-redis-manager.service \
     /etc/systemd/system/pve-redis-api2.service
 systemctl daemon-reload
 
+# 1b. timer di backup automatici delle istanze (le istanze e i loro dati
+# restano: si rimuove solo la schedulazione, che dipende dal manager)
+info "rimozione timer di backup automatici (pveredis-backup-*)"
+for t in /etc/systemd/system/pveredis-backup-*.timer; do
+    [ -e "$t" ] || continue
+    systemctl disable --now "$(basename "$t")" 2>/dev/null || true
+    rm -f "$t"
+done
+rm -f /etc/systemd/system/pveredis-backup-*.service
+
 # 2. rimozione file PVE dell'integrazione
 info "rimozione componenti UI e proxy"
 rm -f /usr/share/pve-manager/js/pve-redis.js

@@ -139,6 +139,9 @@ def sync_tmpfiles(instances=None):
     if instances is None:
         st = get_store()
         instances = st.data.get("instances", {})
+    if paths.TMPFILES_SKIP:
+        # ambiente di test isolato: non toccare /etc/tmpfiles.d reale
+        return
     lines = [
         "# Gestito da pve-redis-manager (prm). NON editare a mano.",
         "# Ricrea /run/pve-redis/<istanza> dopo il wipe di /run al riavvio.",
@@ -623,6 +626,15 @@ def _delete_locked(st, name, keep_data=False):
         control(name, "stop")
     except Exception:
         pass
+    # timer di backup automatici dell'istanza (import lazy: evita ciclo)
+    try:
+        from . import backup as _backup
+        inst["backup_policy"] = {**(inst.get("backup_policy") or {}),
+                                 "enabled": False}
+        st.save()
+        _backup.sync_backup_timer(name)
+    except Exception:
+        pass
     try:
         subprocess.run(["systemctl", "disable", _unit_name(name)],
                        capture_output=True)
@@ -863,6 +875,109 @@ def live_config(name):
     out = {}
     for i in range(0, len(lines) - 1, 2):
         out[lines[i]] = lines[i + 1]
+    return out
+
+
+def latency_histogram(name):
+    """Percentili di latenza dell'istanza (LATENCY HISTOGRAM, p50..p99.9).
+
+    Solo lettura: nessun LATENCY RESET (non altera lo stato dell'istanza).
+
+    Redis 8 risponde con una mappa per comando {calls, histogram_usec[]} dove
+    histogram_usec è una sequenza PIATTA di coppie (usec, cumulato). I
+    percentili aggregati vengono calcolati localmente; se il client emette
+    righe 'p50 = ...' già pronte, vengono usate direttamente."""
+    inst = get_instance(name)
+    pw = _instance_password(inst)
+    cmd = ["redis-cli", "-p", str(inst["port"]), "LATENCY", "HISTOGRAM"]
+    env = dict(os.environ)
+    if pw:
+        env["REDISCLI_AUTH"] = pw  # S04
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                       timeout=15)
+    if r.returncode != 0:
+        _err(f"LATENCY HISTOGRAM fallito: {r.stderr.strip()}")
+    lines = [ln.strip() for ln in r.stdout.splitlines()]
+    unit = "microseconds"
+    percentiles = {}
+    for line in lines:
+        if line.lower().startswith("unit"):
+            unit = line.split(":", 1)[1].strip()
+        m = re.match(r'^p(\d+(?:\.\d+)?)\s*=\s*([0-9.]+(?:e[+-]?\d+)?)',
+                     line, re.I)
+        if m:
+            q = m.group(1)
+            base = q.rstrip("0").rstrip(".")
+            percentiles["p" + q] = float(m.group(2))
+            percentiles["p" + base] = float(m.group(2))
+    if not percentiles:
+        percentiles = _parse_latency_histogram_lines(lines)
+    calls = None
+    try:
+        info = live_info(name) or {}
+        calls = int(info.get("total_commands_processed") or 0)
+    except (TypeError, ValueError):
+        calls = None
+    if calls is not None:
+        percentiles.setdefault("calls", calls)
+    return {"instance": name, "unit": unit, "percentiles": percentiles,
+            "total_commands_processed": calls}
+
+
+def _parse_latency_histogram_lines(lines):
+    """Aggrega le coppie (usec, cumulato) per comando in percentili globali."""
+    groups = {}
+    i = 0
+    n = len(lines)
+    while i < n:
+        tok = lines[i]
+        if tok in ("calls", "histogram_usec") or not tok:
+            i += 1
+            continue
+        if i + 3 <= n and lines[i + 1] == "calls":
+            try:
+                calls = int(lines[i + 2])
+            except ValueError:
+                i += 1
+                continue
+            j = i + 3
+            pairs = []
+            if j < n and lines[j] == "histogram_usec":
+                j += 1
+                vals = []
+                while j < n and re.fullmatch(r'\d+', lines[j] or ""):
+                    vals.append(int(lines[j]))
+                    j += 1
+                # coppie piatte (usec, cumulato)
+                for k in range(0, len(vals) - 1, 2):
+                    pairs.append((vals[k], vals[k + 1]))
+            groups[tok] = {"calls": calls, "pairs": pairs}
+            i = j
+        else:
+            i += 1
+    if not groups:
+        return {}
+    total_calls = sum(g["calls"] for g in groups.values())
+    if total_calls <= 0:
+        return {}
+    # per ogni uso di bucket: cumulato complessivo = somma dei cumulati per
+    # comando all'ultima coppia con usec <= bucket
+    events = []
+    for g in groups.values():
+        prev = 0
+        for usec, cum in sorted(g["pairs"]):
+            events.append((usec, g["calls"], cum - prev))  # contributo delta
+            prev = cum
+    events.sort(key=lambda e: e[0])
+    out = {}
+    targets = {"p50": 0.50, "p75": 0.75, "p90": 0.90, "p95": 0.95,
+               "p99": 0.99, "p999": 0.999}
+    cum = 0
+    for usec, _, delta in events:
+        cum += delta
+        for pname, frac in list(targets.items()):
+            if pname not in out and cum >= frac * total_calls:
+                out[pname] = usec
     return out
 
 

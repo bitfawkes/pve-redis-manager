@@ -20,6 +20,7 @@ from . import backup as backupmod
 from . import caps as capslib
 from . import change as changemod
 from . import directives as D
+from . import health as healthmod
 from . import instances as instmod
 from . import lock
 from . import metrics as metricsmod
@@ -41,7 +42,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="pve-redis-manager", version="1.1.0",
+app = FastAPI(title="pve-redis-manager", version="1.2.0",
               description="Gestione nativa istanze Redis su Proxmox VE",
               docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=lifespan)
@@ -751,14 +752,75 @@ def profile_apply_preview(pid: str, body: dict, p=Depends(require_auth)):
 def profile_apply(name: str, body: dict, p=Depends(require_admin)):
     """Applica un profilo creando una modifica in staging (ciclo controllato)."""
     try:
-        preview = profmod.apply_profile(name, body.get("profile", ""),
+        pid = body.get("profile", "")
+        preview = profmod.apply_profile(name, pid,
                                         mode=body.get("mode", "conflict"))
         staged = changemod.stage_config(name, {"text": preview["new_text"]},
                                         actor=p["username"],
                                         comment=f"applicazione profilo "
-                                                f"{body.get('profile')} "
-                                                f"(mode={body.get('mode')})")
+                                                f"{pid} "
+                                                f"(mode={body.get('mode')})",
+                                        profile=pid)
         return secretmod.redact(staged)
+    except RuntimeError as e:
+        return err(e)
+
+
+# ---------------------------------------------------------------------------
+# Persistenza: conformità profilo, salute RDB/AOF/fsync, latenza
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/instances/{name}/persistence")
+def instance_persistence(name: str, p=Depends(require_auth)):
+    """Conformità del profilo dichiarato + salute persistenza dell'istanza."""
+    try:
+        instmod.get_instance(name)
+        return {
+            "conformance": profmod.check_profile_conformance(name),
+            "health": healthmod.check(name),
+        }
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.get("/api/v1/instances/{name}/latency")
+def instance_latency(name: str, p=Depends(require_auth)):
+    """Percentili di latenza (LATENCY HISTOGRAM) dell'istanza."""
+    try:
+        return instmod.latency_histogram(name)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.get("/api/v1/persistence/alerts")
+def persistence_alerts(p=Depends(require_auth)):
+    """Ultimi allarmi di persistenza registrati dal collettore metriche."""
+    return {"alerts": metricsmod.list_alerts()}
+
+
+# ---------------------------------------------------------------------------
+# Policy backup automatici (systemd timer per istanza)
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/instances/{name}/backup-policy")
+def backup_policy_get(name: str, p=Depends(require_auth)):
+    try:
+        return backupmod.get_backup_policy(name)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.put("/api/v1/instances/{name}/backup-policy")
+def backup_policy_set(name: str, body: dict, p=Depends(require_admin)):
+    try:
+        return backupmod.set_backup_policy(name, body)
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.post("/api/v1/instances/{name}/backup-policy/run")
+def backup_policy_run(name: str, p=Depends(require_admin)):
+    """Esegue subito il backup secondo la policy configurata."""
+    try:
+        return backupmod.run_backup_once(name, comment="manual (policy)")
     except RuntimeError as e:
         return err(e)
 
