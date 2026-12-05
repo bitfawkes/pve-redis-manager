@@ -114,8 +114,10 @@ def main():
 
         # 3. ACL utente applicativo con privilegi minimi
         def acl_flow():
+            # password di test generata a runtime (mai una costante nel repo)
+            app1_pw = "t" + __import__("secrets").token_hex(16)
             A.upsert_user(NAMES[0], {"name": "app1", "on": True,
-                                     "password": "app1secret",
+                                     "password": app1_pw,
                                      "keys": ["app:*"], "channels": [],
                                      "commands": "+@all -@admin -@dangerous"})
             A.apply_acl(NAMES[0])
@@ -126,7 +128,7 @@ def main():
             # accesso come app1 limitato alle chiavi app:*
             port = I.get_instance(NAMES[0])["port"]
             env = dict(os.environ)
-            env["REDISCLI_AUTH"] = "app1secret"
+            env["REDISCLI_AUTH"] = app1_pw
             r = subprocess.run(["redis-cli", "-p", str(port), "--user", "app1",
                                 "SET", "app:k1", "v1"], env=env,
                                capture_output=True, text=True)

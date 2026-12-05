@@ -31,8 +31,15 @@ LOG_ERROR_MARKERS = (
     "Fatal error loading the DB",
     "Error moving temp append only file",
     "Failed opening the RDB file",
-    "Background append only file rewriting",
+    # NB: NON usare "Background append only file rewriting" da solo: la stessa
+    # stringa compare nel log anche per il SUCCESSO ("... rewriting started by
+    # pid N"). Solo gli esiti negativi sono errori.
+    "Background append only file rewriting failed",
+    "Background AOF rewrite terminated with error",
+    "Background saving error",
+    "Background saving terminated with error",
     "Aborting the rewrite because the write failed",
+    "MISCONF Redis is configured to save RDB snapshots",
 )
 
 NON_DURABLE_FS = ("tmpfs", "ramfs", "nfs", "nfs4", "overlay", "fuse",
