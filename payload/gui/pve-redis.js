@@ -1054,6 +1054,9 @@ Ext.define('PVE.redis.UI', {
                       gettext('Porta'), value: 0, minValue: 0, maxValue: 65535 },
                     { xtype: 'textfield', name: 'bind', fieldLabel:
                       gettext('Bind'), value: '127.0.0.1' },
+                    { xtype: 'textfield', name: 'guest_bind', fieldLabel:
+                      gettext('Bind guest (IP privato)'),
+                      emptyText: gettext('nessuno: solo loopback') },
                     { xtype: 'combo', name: 'binary', fieldLabel:
                       gettext('Binario'), store: Ext.create('Ext.data.Store', {
                           fields: ['path'], data: [],
@@ -1087,6 +1090,7 @@ Ext.define('PVE.redis.UI', {
                         name: v.name,
                         port: v.port || undefined,
                         bind: v.bind || undefined,
+                        guest_bind: v.guest_bind || undefined,
                         binary: v.binary || undefined,
                         description: v.description || '',
                         apply_profile: v.apply_profile || undefined,
@@ -1519,9 +1523,22 @@ Ext.define('PVE.redis.UI', {
                     { xtype: 'textarea', name: 'channels', fieldLabel:
                       gettext('Canali Pub/Sub'), height: 40,
                       value: (b.channels || []).join('\n') },
+                    { xtype: 'combo', name: 'perms', fieldLabel:
+                      gettext('Permessi (preset)'),
+                      value: b.perms || 'rw',
+                      store: ['rw', 'ro', 'pubsub', 'custom'],
+                      editable: false, forceSelection: true,
+                      listeners: {
+                          change: function(c, nv) {
+                              var f = win.down('textfield[name=commands]');
+                              if (f) { f.setDisabled(nv !== 'custom'); }
+                          },
+                      } },
                     { xtype: 'textfield', name: 'commands', fieldLabel:
-                      gettext('Comandi'), value: b.commands ||
-                        '+@all -@admin -@dangerous' },
+                      gettext('Comandi (solo preset custom)'),
+                      value: b.commands ||
+                          '+@read +@write -@admin -@dangerous',
+                      disabled: (b.perms || 'rw') !== 'custom' },
                     { xtype: 'combo', name: 'net_policy', fieldLabel:
                       gettext('Policy rete'), value: b.net_policy || 'allow',
                       store: ['allow', 'deny'], editable: false },
@@ -1544,6 +1561,7 @@ Ext.define('PVE.redis.UI', {
                         username: v.username,
                         keys: lines(v.keys),
                         channels: lines(v.channels),
+                        perms: v.perms || 'rw',
                         commands: v.commands || '',
                         net_policy: v.net_policy,
                         comment: v.comment || '',
@@ -2197,6 +2215,8 @@ Ext.define('PVE.redis.CardInstances', {
                   itemId: 'd-status', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Porta / Bind'),
                   itemId: 'd-net', columnWidth: 0.33, labelWidth: 110 },
+                { xtype: 'displayfield', fieldLabel: gettext('Bind guest'),
+                  itemId: 'd-gbind', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Versione'),
                   itemId: 'd-ver', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Uptime'),
@@ -2242,6 +2262,7 @@ Ext.define('PVE.redis.CardInstances', {
             PVE.redis.Utils.statusMeta(d.status).text +
             (d.enabled ? ' (' + gettext('abilitata') + ')' : ''));
         set('#d-net', (d.port || '-') + ' / ' + (d.bind || '-'));
+        set('#d-gbind', d.guest_bind || '-');
         set('#d-ver', lv.redis_version || d.version || '-');
         var up = lv.uptime_seconds;
         if (up !== undefined && up !== null) {
@@ -2956,9 +2977,15 @@ Ext.define('PVE.redis.CardWorkloads', {
                 { text: gettext('Istanza Redis'), dataIndex: 'binding',
                   width: 150,
                   renderer: function(v) { return (v && v.instance) || '-'; } },
-                { text: gettext('Utente ACL'), dataIndex: 'binding', width: 150,
+                { text: gettext('Utente ACL'), dataIndex: 'binding', width: 120,
                   renderer: function(v) { return (v && v.username) || '-'; } },
-                { text: gettext('Chiavi'), dataIndex: 'binding', width: 200,
+                { text: gettext('Permessi'), dataIndex: 'binding', width: 110,
+                  renderer: function(v) {
+                      if (!v) { return '-'; }
+                      var p = v.perms || 'custom';
+                      return p + (v.revoked ? ' (' + gettext('revocato') + ')' : '');
+                  } },
+                { text: gettext('Chiavi'), dataIndex: 'binding', width: 180,
                   renderer: function(v) {
                       return PVE.redis.Utils.arr(v && v.keys);
                   } },
@@ -2973,6 +3000,42 @@ Ext.define('PVE.redis.CardWorkloads', {
                       var r = me.grid.getSelection()[0];
                       if (r) { PVE.redis.UI.workloadEditor(r.data,
                                                           me.reload); }
+                  } },
+                { text: gettext('Revoca / Ripristina'), iconCls: 'fa fa-ban',
+                  handler: function() {
+                      var r = me.grid.getSelection()[0];
+                      if (!r || !r.get('binding')) { return; }
+                      var revoked = r.get('binding').revoked;
+                      var ep = revoked ? '/restore' : '/revoke';
+                      PVE.redis.API.post('/workloads/' + r.get('vmid') + ep)
+                          .then(function() { me.reload(); })
+                          .catch(function(e) {
+                              Ext.Msg.alert(gettext('Errore'), e.message);
+                          });
+                  } },
+                { text: gettext('Testa connessione'), iconCls: 'fa fa-plug',
+                  handler: function() {
+                      var r = me.grid.getSelection()[0];
+                      if (!r || !r.get('binding')) { return; }
+                      PVE.redis.API.post('/workloads/' + r.get('vmid') + '/check')
+                          .then(function(d) {
+                              Ext.Msg.alert(gettext('Test di connessione'),
+                                  JSON.stringify(d, null, 2));
+                          }).catch(function(e) {
+                              Ext.Msg.alert(gettext('Errore'), e.message);
+                          });
+                  } },
+                { text: gettext('Stato'), iconCls: 'fa fa-info-circle',
+                  handler: function() {
+                      var r = me.grid.getSelection()[0];
+                      if (!r || !r.get('binding')) { return; }
+                      PVE.redis.API.q('/workloads/' + r.get('vmid'))
+                          .then(function(d) {
+                              Ext.Msg.alert(gettext('Stato workload'),
+                                  JSON.stringify(d, null, 2));
+                          }).catch(function(e) {
+                              Ext.Msg.alert(gettext('Errore'), e.message);
+                          });
                   } },
                 { text: gettext('Rimuovi binding'), iconCls: 'fa fa-unlink',
                   handler: function() {
