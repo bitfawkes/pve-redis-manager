@@ -38,19 +38,32 @@ info() { echo "[pve-redis] $*"; }
 
 # 1. arresto e rimozione servizi
 info "arresto servizi dell'integrazione"
+# BARRIERA DI SICUREZZA: i comandi systemctl operano SEMPRE sul sistema reale,
+# indipendentemente da $SYSTEMD_DIR. Se la directory delle unit non e' quella
+# di sistema, questa NON e' un'installazione reale (sandbox di test) e i
+# servizi non devono essere toccati.
+if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ]; then
+    MANAGE_SERVICES=1
+else
+    MANAGE_SERVICES=0
+    info "directory unit $SYSTEMD_DIR non di sistema: servizi NON gestiti (sandbox di test)"
+fi
 if [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ]; then
+    MANAGE_SERVICES=0
     info "[test] arresto servizi saltato (PRM_TEST_SKIP_UNITS=1)"
 fi
-systemctl disable --now pve-redis-manager.service \
-    pve-redis-ui.path pve-redis-ui.service \
-    pve-redis-cert.path pve-redis-cert.service \
-    pve-redis-api2.path pve-redis-api2.service \
-    2>/dev/null || true
-systemctl stop pve-redis-manager.service \
-    pve-redis-ui.path pve-redis-ui.service \
-    pve-redis-cert.path pve-redis-cert.service \
-    pve-redis-api2.path pve-redis-api2.service \
-    2>/dev/null || true
+if [ "$MANAGE_SERVICES" = 1 ]; then
+    systemctl disable --now pve-redis-manager.service \
+        pve-redis-ui.path pve-redis-ui.service \
+        pve-redis-cert.path pve-redis-cert.service \
+        pve-redis-api2.path pve-redis-api2.service \
+        2>/dev/null || true
+    systemctl stop pve-redis-manager.service \
+        pve-redis-ui.path pve-redis-ui.service \
+        pve-redis-cert.path pve-redis-cert.service \
+        pve-redis-api2.path pve-redis-api2.service \
+        2>/dev/null || true
+fi
 rm -f "$SYSTEMD_DIR"/pve-redis-manager.service \
     "$SYSTEMD_DIR"/pve-redis-ui.path \
     "$SYSTEMD_DIR"/pve-redis-ui.service \
@@ -58,23 +71,36 @@ rm -f "$SYSTEMD_DIR"/pve-redis-manager.service \
     "$SYSTEMD_DIR"/pve-redis-cert.service \
     "$SYSTEMD_DIR"/pve-redis-api2.path \
     "$SYSTEMD_DIR"/pve-redis-api2.service
-systemctl daemon-reload
+[ "$MANAGE_SERVICES" = 1 ] && systemctl daemon-reload || true
 
 # 1b. timer di backup automatici delle istanze (le istanze e i loro dati
 # restano: si rimuove solo la schedulazione, che dipende dal manager)
 info "rimozione timer di backup automatici (pveredis-backup-*)"
 for t in "$SYSTEMD_DIR"/pveredis-backup-*.timer; do
     [ -e "$t" ] || continue
-    systemctl disable --now "$(basename "$t")" 2>/dev/null || true
+    [ "$MANAGE_SERVICES" = 1 ] && \
+        systemctl disable --now "$(basename "$t")" 2>/dev/null || true
     rm -f "$t"
 done
 rm -f "$SYSTEMD_DIR"/pveredis-backup-*.service
 
 # 2. rimozione file PVE dell'integrazione
-info "rimozione componenti UI e proxy"
-rm -f "$PVE_MANAGER_DIR"/js/pve-redis.js
-rm -f "$PVE_PERL_DIR"/API2/Redis.pm
-rm -f "$PVE_SYS_CONF_DIR/proxy.secret"
+# BARRIERA: la rimozione avviene SOLO se i percorsi sono quelli reali del nodo.
+# In una sandbox di test (percorsi rediretti) i file reali non devono mai
+# essere toccati, nemmeno per errore di configurazione delle variabili.
+if [ "$PVE_MANAGER_DIR" = "/usr/share/pve-manager" ] \
+    && [ "$PVE_PERL_DIR" = "/usr/share/perl5/PVE" ] \
+    && [ "$PVE_SYS_CONF_DIR" = "/etc/pve-redis" ]; then
+    info "rimozione componenti UI e proxy"
+    rm -f "$PVE_MANAGER_DIR/js/pve-redis.js"
+    rm -f "$PVE_PERL_DIR/API2/Redis.pm"
+    rm -f "$PVE_SYS_CONF_DIR/proxy.secret"
+else
+    info "percorsi non di sistema (sandbox): i file PVE reali NON vengono rimossi"
+    rm -f "$PVE_MANAGER_DIR/js/pve-redis.js" 2>/dev/null || true
+    rm -f "$PVE_PERL_DIR/API2/Redis.pm" 2>/dev/null || true
+    rm -f "$PVE_SYS_CONF_DIR/proxy.secret" 2>/dev/null || true
+fi
 
 # 3. ripristino dei file PVE originali
 TPL="$PVE_MANAGER_DIR/index.html.tpl"

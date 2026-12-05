@@ -40,8 +40,7 @@ elif [ -d /root/pve-redis-manager ]; then
 else
     PRM_HOME="/opt/pve-redis-manager"
 fi
-MANAGER_PORT="${MANAGER_PORT:-8443}"
-PRM_REPO_URL="${PRM_REPO_URL:-https://codeload.github.com/bitfawkes/Proxmox-Redis-Integration/tar.gz/refs/heads}"
+MANAGER_PORT="${MANAGER_PORT:-8443}"PRM_REPO_URL="${PRM_REPO_URL:-https://codeload.github.com/bitfawkes/Proxmox-Redis-Integration/tar.gz/refs/heads}"
 PRM_BRANCH="${PRM_BRANCH:-main}"
 # Per installazioni standalone si consiglia di fissare un tag verificato
 # (PRM_BRANCH=v1.1.0); in ogni caso il payload scaricato viene validato con
@@ -64,6 +63,32 @@ KEEP_UPGRADE_BACKUPS="${PRM_KEEP_UPGRADE_BACKUPS:-5}"
 MODE="${1:-install}"
 [ "$MODE" = "--dry-run" ] && PRM_DRYRUN=1
 
+# --- presidio read-only -----------------------------------------------------
+# --verify e --dry-run NON devono MAI scrivere: nessun comando che modifichi
+# file, servizi o configurazioni puo' essere eseguito in queste modalita'.
+# PRM_READONLY_MODE=1 e' esportata alle funzioni di scrittura come barriera.
+case "$MODE" in
+    --verify|--dry-run|--check)
+        READONLY=1
+        PRM_READONLY_MODE=1
+        ;;
+    *) READONLY=0 ;;
+esac
+export PRM_READONLY_MODE
+
+# --- barriera sui servizi ---------------------------------------------------
+# I comandi systemctl operano SEMPRE sul sistema reale, a prescindere da
+# $SYSTEMD_DIR. Se la directory delle unit non e' quella di sistema, questa
+# NON e' un'installazione reale (sandbox di test): nessun servizio va toccato.
+# In modalita' read-only nessun servizio va mai modificato.
+if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ] && [ "$READONLY" != 1 ] \
+    && [ "${PRM_TEST_SKIP_UNITS:-0}" != 1 ]; then
+    MANAGE_SERVICES=1
+else
+    MANAGE_SERVICES=0
+fi
+export MANAGE_SERVICES
+
 # --- log e helper -----------------------------------------------------------
 LOG="${PRM_LOG:-/var/log/pve-redis-install.log}"
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
@@ -71,6 +96,23 @@ exec > >(tee -a "$LOG") 2>&1
 
 info() { echo "[pve-redis] $*"; }
 err()  { echo "[pve-redis][ERRORE] $*" >&2; }
+
+# in read-only gli interruttori di TEST vengono ignorati SOLO quando la
+# verifica è invocata direttamente dall'utente. Le verifiche interne ad altre
+# modalità (upgrade.sh chiama install.sh --verify) mantengono l'isolamento dei
+# test, impostando PRM_INTERNAL_VERIFY=1.
+if [ "$READONLY" = 1 ]; then
+    if [ "${PRM_INTERNAL_VERIFY:-0}" = 1 ]; then
+        info "nota: verifica interna (PRM_INTERNAL_VERIFY=1): interruttori di test attivi"
+    else
+        for v in PRM_TEST_SKIP_APT PRM_TEST_SKIP_UNITS PRM_TEST_FORCE_VERIFY_FAIL; do
+            if [ -n "${!v:-}" ]; then
+                info "nota: $v ignorata in modalita' $MODE"
+                unset "$v"
+            fi
+        done
+    fi
+fi
 
 # --- journal e backup per il rollback automatico (solo azioni di QUESTA
 #     esecuzione; i dati Redis e le istanze pveredis-* non sono mai toccati) --
@@ -519,7 +561,7 @@ step_units() {
         chmod 0644 "$SYSTEMD_DIR/$tpl"
         journal_add "$SYSTEMD_DIR/$tpl"
     done
-    systemctl daemon-reload
+    [ "$MANAGE_SERVICES" = 1 ] && systemctl daemon-reload || true
     info "unit systemd scritte"
 }
 
@@ -541,6 +583,11 @@ step_activate() {
             echo "$u disabled" >> "$JOURNAL.units"
         fi
     done
+    if [ "$MANAGE_SERVICES" != 1 ]; then
+        info "[sicurezza] servizi non gestiti (systemd dir di test o modalita' read-only)"
+        : > "$JOURNAL.units"
+        return 0
+    fi
     systemctl enable --now pve-redis-manager.service
     systemctl enable --now pve-redis-ui.path pve-redis-cert.path \
         pve-redis-api2.path
@@ -661,7 +708,7 @@ case "$MODE" in
         ;;
     --patch-only)
         step_pve_files
-        systemctl restart pveproxy
+        [ "$MANAGE_SERVICES" = 1 ] && systemctl restart pveproxy
         info "patch-only completato"
         ;;
     --uninstall)

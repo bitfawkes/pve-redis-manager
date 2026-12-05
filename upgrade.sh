@@ -92,7 +92,8 @@ trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$UPGRADE_FAILED" = "0" ]; then on_error; f
 bash "$REPO_ROOT/install.sh"
 
 info "verifica post-aggiornamento"
-if ! bash "$REPO_ROOT/install.sh" --verify; then
+# verifica interna: mantiene l'isolamento dei test eventualmente in uso
+if ! PRM_INTERNAL_VERIFY=1 bash "$REPO_ROOT/install.sh" --verify; then
     err "verifica post-aggiornamento fallita"
     exit 1
 fi
