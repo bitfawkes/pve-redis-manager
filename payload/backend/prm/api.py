@@ -42,7 +42,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="pve-redis-manager", version="1.2.0",
+app = FastAPI(title="pve-redis-manager", version="1.3.0",
               description="Gestione nativa istanze Redis su Proxmox VE",
               docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=lifespan)
@@ -242,6 +242,7 @@ class InstanceSpec(BaseModel):
     binary: str | None = None
     port: int | None = None
     bind: str | None = None
+    guest_bind: str | None = None
     resources: dict | None = None
     description: str | None = ""
     apply_profile: str | None = None
@@ -412,8 +413,8 @@ def directive_catalog(p=Depends(require_auth)):
 @app.get("/api/v1/instances")
 def instances_list(p=Depends(require_auth)):
     # B04: payload minimo verso la UI (niente percorsi di sistema né ACL)
-    _PUBLIC = ("name", "port", "bind", "version", "description", "enabled",
-               "profile")
+    _PUBLIC = ("name", "port", "bind", "guest_bind", "version",
+               "description", "enabled", "profile")
     out = []
     for name, i in instmod.list_instances().items():
         s = instmod.status(name)
@@ -438,7 +439,7 @@ def instance_create(spec: InstanceSpec, p=Depends(require_admin)):
 def instance_get(name: str, p=Depends(require_auth)):
     try:
         i = instmod.get_instance(name)
-        _PUBLIC = ("name", "port", "bind", "version", "binary",
+        _PUBLIC = ("name", "port", "bind", "guest_bind", "version", "binary",
                    "description", "enabled", "profile")
         return {k: i.get(k) for k in _PUBLIC} | \
                {"status": instmod.status(name)["active"],
@@ -489,6 +490,24 @@ def instance_status(name: str, p=Depends(require_auth)):
 def instance_logs(name: str, lines: int = 200, p=Depends(require_auth)):
     try:
         return {"logs": instmod.journal(name, lines)}
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.get("/api/v1/instances/{name}/connections")
+def instance_connections(name: str, p=Depends(require_auth)):
+    """Connessioni per utente ACL + rifiuti/errori globali."""
+    try:
+        return instmod.connections(name)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.get("/api/v1/instances/{name}/acl/log")
+def instance_acl_log(name: str, count: int = 20, p=Depends(require_auth)):
+    """Ultime violazioni ACL (ACL LOG)."""
+    try:
+        return aclmod.acl_log(name, count)
     except RuntimeError as e:
         return err(e, 404)
 
@@ -871,9 +890,59 @@ def workload_network(p=Depends(require_auth)):
 
 @app.post("/api/v1/workloads/network-policy/apply")
 def workload_network_apply(p=Depends(require_admin)):
-    """Applica le regole firewall PVE suggerite per i workload collegati."""
+    """Applica le regole firewall PVE pianificate per i workload collegati."""
     try:
         return wlmod.apply_network_policy()
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.get("/api/v1/workloads/permissions")
+def workloads_permissions(p=Depends(require_auth)):
+    """Preset di permessi least-privilege disponibili (rw/ro/pubsub/custom)."""
+    return {"presets": wlmod.PERMS_PRESETS,
+            "default": wlmod.PERMS_DEFAULT}
+
+
+@app.get("/api/v1/workloads/{vmid}")
+def workload_get(vmid: str, p=Depends(require_auth)):
+    try:
+        return wlmod.workload_status(vmid)
+    except RuntimeError as e:
+        return err(e, 404)
+
+
+@app.post("/api/v1/workloads/{vmid}/revoke")
+def workload_revoke(vmid: str, p=Depends(require_admin)):
+    """Revoca immediata (utente ACL spento a caldo, binding conservato)."""
+    try:
+        return wlmod.revoke_workload(vmid)
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.post("/api/v1/workloads/{vmid}/restore")
+def workload_restore(vmid: str, p=Depends(require_admin)):
+    try:
+        return wlmod.restore_workload(vmid)
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.post("/api/v1/workloads/{vmid}/rotate")
+def workload_rotate(vmid: str, p=Depends(require_admin)):
+    try:
+        return wlmod.rotate_workload_password(vmid)
+    except RuntimeError as e:
+        return err(e)
+
+
+@app.post("/api/v1/workloads/{vmid}/check")
+def workload_check(vmid: str, timeout: int = 4,
+                   p=Depends(require_auth)):
+    """Test TCP reale dal workload verso l'endpoint Redis (non solo config)."""
+    try:
+        return wlmod.check_connectivity(vmid, timeout=timeout)
     except RuntimeError as e:
         return err(e)
 

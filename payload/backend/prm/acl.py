@@ -208,6 +208,32 @@ def effective_users(name):
     return out
 
 
+def acl_log(name, count=20):
+    """Ultime violazioni ACL dell'istanza (ACL LOG, sola lettura)."""
+    inst = instances.get_instance(name)
+    pw = instances._instance_password(inst)
+    cmd = ["redis-cli", "-p", str(inst["port"]), "ACL", "LOG",
+           str(int(count))]
+    env = dict(os.environ)
+    if pw:
+        env["REDISCLI_AUTH"] = pw  # S04
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                       timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError(f"ACL LOG fallito: "
+                           f"{r.stderr.strip() or r.stdout.strip()}")
+    out = []
+    for line in r.stdout.splitlines():
+        entry = {}
+        for tok in line.split():
+            if "=" in tok:
+                k, _, v = tok.partition("=")
+                entry[k.strip()] = v.strip()
+        if entry:
+            out.append(entry)
+    return {"instance": name, "entries": out}
+
+
 def _now():
     import time
     return time.strftime("%Y-%m-%dT%H:%M:%S")

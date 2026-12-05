@@ -46,6 +46,11 @@ def cmd_instance(args):
                 s = I.status(name)
                 out.append({**i, "status": s["active"], "live": s["info"]})
             _out(out)
+        elif args.action == "connections":
+            _out(I.connections(args.name))
+        elif args.action == "acl-log":
+            from . import acl as A
+            _out(A.acl_log(args.name, args.lines))
         elif args.action == "persistence":
             from . import health as H
             from . import profiles as P
@@ -55,6 +60,7 @@ def cmd_instance(args):
             _out(I.latency_histogram(args.name))
         elif args.action == "create":
             spec = {"name": args.name, "port": args.port, "bind": args.bind,
+                    "guest_bind": args.guest_bind,
                     "apply_profile": args.profile,
                     "resources": {"memory_max": args.memory,
                                   "cpu_quota": args.cpu} if (args.memory or args.cpu) else None,
@@ -153,16 +159,30 @@ def cmd_workload(args):
         if args.action == "list":
             _out(W.list_workloads())
         elif args.action == "set":
-            _out(W.set_workload(args.vmid, {
-                "instance": args.instance, "keys": args.keys.split(",") if args.keys else [],
-                "channels": args.channels.split(",") if args.channels else [],
-                "commands": args.commands}))
+            spec = {"instance": args.instance,
+                    "keys": args.keys.split(",") if args.keys else [],
+                    "channels": args.channels.split(",") if args.channels else [],
+                    "commands": args.commands,
+                    "perms": args.perms,
+                    "password": args.password}
+            _out(W.set_workload(args.vmid, spec))
         elif args.action == "unset":
             _out(W.unset_workload(args.vmid))
         elif args.action == "regen":
             _out(W.regenerate_workload_acls())
+        elif args.action == "status":
+            _out(W.workload_status(args.vmid))
+        elif args.action == "revoke":
+            _out(W.revoke_workload(args.vmid))
+        elif args.action == "restore":
+            _out(W.restore_workload(args.vmid))
+        elif args.action == "rotate":
+            _out(W.rotate_workload_password(args.vmid))
+        elif args.action == "check":
+            _out(W.check_connectivity(args.vmid, timeout=args.timeout))
     except Exception as e:
         _out({"error": str(e)})
+        raise SystemExit(1)
 
 
 def cmd_backup(args):
@@ -233,10 +253,11 @@ def build_parser():
                                        "disable", "status", "logs", "show",
                                        "auth-migrate", "orphans",
                                        "cleanup-orphan", "persistence",
-                                       "latency"])
+                                       "latency", "connections", "acl-log"])
     ip.add_argument("name", nargs="?")
     ip.add_argument("--port", type=int)
     ip.add_argument("--bind")
+    ip.add_argument("--guest-bind")
     ip.add_argument("--profile")
     ip.add_argument("--memory")
     ip.add_argument("--cpu", type=int)
@@ -271,12 +292,17 @@ def build_parser():
     up.set_defaults(fn=cmd_user)
 
     wp = sub.add_parser("workload")
-    wp.add_argument("action", choices=["list", "set", "unset", "regen"])
+    wp.add_argument("action", choices=["list", "set", "unset", "regen",
+                                       "status", "revoke", "restore",
+                                       "rotate", "check"])
     wp.add_argument("vmid", nargs="?")
     wp.add_argument("--instance")
     wp.add_argument("--keys")
     wp.add_argument("--channels")
-    wp.add_argument("--commands", default="+@all -@admin -@dangerous")
+    wp.add_argument("--commands")
+    wp.add_argument("--perms", choices=["rw", "ro", "pubsub", "custom"])
+    wp.add_argument("--password")
+    wp.add_argument("--timeout", type=int, default=4)
     wp.set_defaults(fn=cmd_workload)
 
     sp2 = sub.add_parser("serve")

@@ -14,6 +14,51 @@ from .storage import get_store
 
 PVESH = "/usr/bin/pvesh"
 
+# Preset di permessi least-privilege (sostituiscono '+@all -@admin'):
+# ogni workload autorizzato ha SOLO i comandi necessari, mai @admin/@dangerous.
+# NOTA: niente '-@slow': in Redis 8 SET/GET risultano in @slow e verrebbero
+# negati; i comandi lenti/pericolosi sono negati esplicitamente.
+PERMS_PRESETS = {
+    "rw": "+@read +@write +ping +echo +select -@admin -@dangerous "
+          "-flushall -flushdb -keys -scan -save -bgsave -bgrewriteaof "
+          "-lastsave -shutdown -config -debug -monitor -client -command "
+          "-latency -slowlog -object -sort -wait -acl -script",
+    "ro": "+@read +ping +echo +select -@admin -@dangerous "
+          "-keys -scan -monitor -client -command -config -acl -latency "
+          "-slowlog -object -sort -wait -script -debug",
+    "pubsub": "+ping +echo +subscribe +psubscribe +unsubscribe +punsubscribe "
+              "+publish +pubsub +quit",
+}
+PERMS_DEFAULT = "rw"
+
+
+def resolve_perms(spec):
+    """Determina la stringa comandi ACL da spec (perms preset o commands)."""
+    perms = spec.get("perms")
+    commands = spec.get("commands")
+    if perms == "custom":
+        perms = None
+    if perms in PERMS_PRESETS:
+        return PERMS_PRESETS[perms]
+    if perms not in (None, ""):
+        raise RuntimeError(
+            f"perms '{perms}' non valido (rw|ro|pubsub|custom)")
+    if commands is None:
+        return PERMS_PRESETS[PERMS_DEFAULT]
+    return _validate_commands(commands)
+
+
+def _validate_commands(commands):
+    """Solo token ACL ammessi: +cmd/-cmd/+@cat/-@cat (mai stringhe arbitrarie)."""
+    import re as _re
+    tokens = str(commands or "").split()
+    if not tokens:
+        raise RuntimeError("commands vuoto: specificare un preset o dei comandi")
+    for tok in tokens:
+        if not _re.fullmatch(r"[+-]@?[a-z][a-z0-9-]*", tok, _re.I):
+            raise RuntimeError(f"token ACL non valido: '{tok}'")
+    return " ".join(tokens)
+
 
 def pve_resources():
     """Elenco VM/CT dal cluster PVE (API nativa)."""
@@ -113,6 +158,19 @@ def _set_workload(st, vmid, spec):
         plain = aclmod.gen_password()
         hash_pw = aclmod.acl_hash(plain)
         acl_pw = plain
+    # least-privilege: preset perms (rw/ro/pubsub/custom) o commands validati;
+    # il default per i NUOVI workload è 'rw' (mai più '+@all -@admin').
+    # I binding legacy senza perms mantengono i propri comandi finché
+    # l'amministratore non specifica esplicitamente perms o commands.
+    if "perms" in spec or "commands" in spec:
+        commands = resolve_perms(spec)
+        perms = spec.get("perms", "custom")
+    elif not cur.get("commands"):
+        commands = resolve_perms({})
+        perms = PERMS_DEFAULT
+    else:
+        commands = cur["commands"]
+        perms = cur.get("perms", "custom")
     binding = {
         "vmid": vmid,
         "instance": inst_name,
@@ -120,9 +178,11 @@ def _set_workload(st, vmid, spec):
         "password": hash_pw,
         "keys": spec.get("keys", cur.get("keys", [f"app:{vmid}:*"])),
         "channels": spec.get("channels", cur.get("channels", [])),
-        "commands": spec.get("commands", cur.get("commands", "+@all -@admin -@dangerous")),
+        "commands": commands,
+        "perms": perms,
         "comment": spec.get("comment", cur.get("comment", "")),
         "net_policy": spec.get("net_policy", cur.get("net_policy", "allow")),
+        "revoked": cur.get("revoked", False),
         "updated": _now(),
     }
     old_binding = copy.deepcopy(bindings.get(vmid))
@@ -130,7 +190,7 @@ def _set_workload(st, vmid, spec):
     old_acl_users = copy.deepcopy(inst_record.get("acl_users", []))
     try:
         acl_spec = {
-            "name": username, "on": True,
+            "name": username, "on": not binding["revoked"],
             "keys": binding["keys"], "channels": binding["channels"],
             "commands": binding["commands"], "comment": f"workload {vmid}",
         }
@@ -187,6 +247,171 @@ def unset_workload(vmid):
         return True
 
 
+def revoke_workload(vmid):
+    """Revoca immediata: utente ACL spento a caldo, binding conservato.
+
+    La connessione/identità del workload smette di funzionare subito
+    (ACL LOAD), senza cancellare credenziali e binding (ripristinabili)."""
+    vmid = str(vmid)
+    with lock.locked_store() as st:
+        b = st.data.get("workloads", {}).get(vmid)
+        if not b:
+            raise RuntimeError(f"nessun binding per VM/CT {vmid}")
+        inst = st.data["instances"].get(b["instance"])
+        if not inst:
+            raise RuntimeError(f"istanza '{b['instance']}' non trovata")
+        for u in inst.get("acl_users", []):
+            if u["name"] == b["username"]:
+                u["on"] = False
+                break
+        b["revoked"] = True
+        st.save()
+        aclmod.write_acl_file(b["instance"])
+        res = aclmod.apply_acl(b["instance"])
+        st.log_event("warning", f"workload {vmid} REVOCATO (utente "
+                                f"'{b['username']}' spento su "
+                                f"'{b['instance']}')")
+        return {"revoked": True, "vmid": vmid, "username": b["username"],
+                "applied": res}
+
+
+def restore_workload(vmid):
+    """Ripristina un workload revocato (utente ACL riacceso a caldo)."""
+    vmid = str(vmid)
+    with lock.locked_store() as st:
+        b = st.data.get("workloads", {}).get(vmid)
+        if not b:
+            raise RuntimeError(f"nessun binding per VM/CT {vmid}")
+        inst = st.data["instances"].get(b["instance"])
+        if not inst:
+            raise RuntimeError(f"istanza '{b['instance']}' non trovata")
+        for u in inst.get("acl_users", []):
+            if u["name"] == b["username"]:
+                u["on"] = True
+                break
+        b["revoked"] = False
+        st.save()
+        aclmod.write_acl_file(b["instance"])
+        res = aclmod.apply_acl(b["instance"])
+        st.log_event("info", f"workload {vmid} ripristinato")
+        return {"restored": True, "vmid": vmid, "applied": res}
+
+
+def rotate_workload_password(vmid):
+    """Genera una nuova password ACL per il workload e la applica a caldo."""
+    vmid = str(vmid)
+    with lock.locked_store() as st:
+        b = st.data.get("workloads", {}).get(vmid)
+        if not b:
+            raise RuntimeError(f"nessun binding per VM/CT {vmid}")
+        inst = st.data["instances"].get(b["instance"])
+        if not inst:
+            raise RuntimeError(f"istanza '{b['instance']}' non trovata")
+        plain = aclmod.gen_password()
+        for u in inst.get("acl_users", []):
+            if u["name"] == b["username"]:
+                u["password"] = aclmod.acl_hash(plain)
+                u["nopass"] = False
+                break
+        b["password"] = aclmod.acl_hash(plain)
+        st.save()
+        aclmod.write_acl_file(b["instance"])
+        res = aclmod.apply_acl(b["instance"])
+        st.log_event("warning", f"workload {vmid}: password ruotata")
+        # la password in chiaro esiste solo per questa risposta
+        return {"rotated": True, "vmid": vmid, "username": b["username"],
+                "password": plain, "applied": res}
+
+
+def workload_status(vmid):
+    """Stato completo del workload: binding, ACL effettivi, connessioni."""
+    vmid = str(vmid)
+    with lock.locked_store() as st:
+        b = st.data.get("workloads", {}).get(vmid)
+        if not b:
+            raise RuntimeError(f"nessun binding per VM/CT {vmid}")
+        inst = st.data["instances"].get(b["instance"])
+        if not inst:
+            raise RuntimeError(f"istanza '{b['instance']}' non trovata")
+        endpoint = instances.guest_endpoint(inst)
+        conns = {}
+        try:
+            conns = instances.connections(b["instance"])
+        except Exception:
+            conns = {}
+        return {
+            "vmid": vmid, "username": b["username"],
+            "instance": b["instance"], "revoked": b.get("revoked", False),
+            "perms": b.get("perms", "custom"),
+            "keys": b.get("keys", []), "channels": b.get("channels", []),
+            "commands": b.get("commands"),
+            "net_policy": b.get("net_policy"),
+            "endpoint": {"host": endpoint[0], "port": endpoint[1]},
+            "connections": conns.get("by_user", {}).get(b["username"], 0),
+            "instance_connections": conns.get("total"),
+            "rejected_connections": conns.get("rejected_connections"),
+            "updated": b.get("updated"),
+        }
+
+
+def check_connectivity(vmid, timeout=4):
+    """Test TCP REALE verso l'endpoint Redis dal workload stesso.
+
+    LXC: pct exec con bash /dev/tcp. QEMU: qm guest exec (richiede il guest
+    agent nell'immagine). Ritorna {reachable, method, detail}: non si limita
+    a controllare la configurazione, verifica il percorso di rete reale."""
+    vmid = str(vmid)
+    st = get_store()
+    b = st.data.get("workloads", {}).get(vmid)
+    if not b:
+        raise RuntimeError(f"nessun binding per VM/CT {vmid}")
+    inst = st.data["instances"].get(b["instance"])
+    if not inst:
+        raise RuntimeError(f"istanza '{b['instance']}' non trovata")
+    host, port = instances.guest_endpoint(inst)
+    if not host:
+        raise RuntimeError(f"istanza '{b['instance']}': nessun bind guest "
+                           f"(guest_bind assente e bind loopback)")
+    if b.get("revoked"):
+        return {"reachable": False, "method": "skipped",
+                "detail": "workload revocato (ACL off)"}
+    for res in pve_resources():
+        if str(res.get("vmid")) == vmid:
+            rtype, node = res["type"], res["node"]
+            break
+    else:
+        raise RuntimeError(f"VM/CT {vmid} non trovata nel cluster")
+    check = (f"timeout {int(timeout)} bash -c '"
+             f"exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null")
+    if rtype == "lxc":
+        r = subprocess.run(["pct", "exec", vmid, "--", "bash", "-c",
+                            f"timeout {int(timeout)} bash -c "
+                            f"\"exec 3<>/dev/tcp/{host}/{port}\" 2>/dev/null"],
+                           capture_output=True, text=True, timeout=timeout + 10)
+        return {"reachable": r.returncode == 0, "method": "pct exec",
+                "host": host, "port": port,
+                "detail": (r.stderr or "").strip()[-200:] or None}
+    # QEMU: richiede qemu-guest-agent
+    r = subprocess.run(
+        ["qm", "guest", "exec", vmid, "--", "bash", "-c", check],
+        capture_output=True, text=True, timeout=timeout + 15)
+    if r.returncode != 0:
+        return {"reachable": None, "method": "qm guest exec",
+                "detail": "guest agent non disponibile nella VM",
+                "host": host, "port": port}
+    import json as _json
+    try:
+        data = _json.loads(r.stdout)
+        exited = data.get("exited") or (data.get("exitcode", 0) == 0)
+        return {"reachable": bool(exited), "method": "qm guest exec",
+                "host": host, "port": port,
+                "detail": (data.get("err-data") or "").strip()[-200:] or None}
+    except Exception:
+        return {"reachable": None, "method": "qm guest exec",
+                "detail": "risposta guest exec non interpretabile",
+                "host": host, "port": port}
+
+
 def regenerate_workload_acls():
     """Rigenera gli ACL di tutte le istanze dai binding workload correnti."""
     with lock.locked_store() as st:
@@ -217,10 +442,14 @@ def regenerate_workload_acls():
 
 
 def plan_network_policy():
-    """Policy di rete: regole firewall PVE suggerite (VM -> porta istanza).
+    """Policy di rete: regole firewall PVE pianificate per ogni workload.
 
-    Sola pianificazione: nessun effetto sul firewall.
-    """
+    Per il guest firewall PVE servono DUE regole:
+    - output: ACCEPT tcp dport <porta> dest <guest_bind>   (guest -> Redis)
+    - input:  ACCEPT tcp sport <porta> source <guest_bind> (risposte Redis)
+    La destinazione è l'endpoint guest REALE dell'istanza (guest_bind),
+    mai 127.0.0.1 (irraggiungibile dalle VM). Sola pianificazione: nessun
+    effetto sul firewall finché non viene applicata."""
     out = []
     for r in pve_resources():
         vmid = str(r["vmid"])
@@ -228,40 +457,92 @@ def plan_network_policy():
         if not b:
             continue
         inst = instances.get_instance(b["instance"])
-        rule = {"vmid": r["vmid"], "node": r["node"], "type": r["type"],
-                "action": "ACCEPT", "proto": "tcp", "dport": inst["port"],
-                "dest": "127.0.0.1" if inst["bind"] == "127.0.0.1"
-                else inst["bind"],
-                "comment": f"Redis {b['instance']} per workload {vmid}",
-                "applied": False}
-        out.append(rule)
+        host, port = instances.guest_endpoint(inst)
+        if not host:
+            host = inst["bind"]
+        out.append({
+            "vmid": r["vmid"], "node": r["node"], "type": r["type"],
+            "name": r.get("name"),
+            "host": host, "port": int(port),
+            "instance": b["instance"], "username": b["username"],
+            "revoked": b.get("revoked", False),
+            "rules": [
+                {"type": "out", "action": "ACCEPT", "proto": "tcp",
+                 "dport": int(port), "dest": host, "direction": "out",
+                 "comment": f"Redis {b['instance']} per workload {vmid} (out)"},
+                {"type": "in", "action": "ACCEPT", "proto": "tcp",
+                 "sport": int(port), "source": host, "direction": "in",
+                 "comment": f"Redis {b['instance']} per workload {vmid} (in)"},
+            ],
+            "applied": False,
+        })
     return out
+
+
+def _fw_enabled(node, rtype, vmid):
+    """Firewall PVE abilitato per la risorsa? (pvesh, sola lettura)."""
+    r = subprocess.run(
+        [PVESH, "get", f"/nodes/{node}/{rtype}/{vmid}/firewall/options",
+         "--output-format", "json"],
+        capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        return None
+    try:
+        return int(json.loads(r.stdout).get("enable", 0)) == 1
+    except Exception:
+        return None
 
 
 def _rule_equivalent(x, rule):
     """Confronto semantico tra una regola firewall PVE e la regola pianificata.
 
     'proto' assente nella risposta PVE è tollerato (equivalenza wildcard):
-    la regola pianificata è comunque TCP verso la porta/destinazione date."""
+    la regola pianificata è comunque TCP verso la porta/destinazione date.
+    'type' (in/out) è richiesto dall'API PVE e confrontato quando presente."""
     x_proto = str(x.get("proto", "")).lower()
-    return (str(x.get("dport")) == str(rule["dport"])
-            and str(x.get("dest", "")).strip() == str(rule["dest"]).strip()
-            and str(x.get("action", "")).upper() == "ACCEPT"
-            and x_proto in ("", "tcp"))
+    dport = str(x.get("dport")) == str(rule.get("dport"))
+    sport = str(x.get("sport")) == str(rule.get("sport"))
+    dest = str(x.get("dest", "")).strip() == str(rule.get("dest", "")).strip()
+    src = str(x.get("source", "")).strip() == str(rule.get("source", "")).strip()
+    typ = (not rule.get("type") or x.get("type") == rule["type"])
+    return (str(x.get("action", "")).upper() == "ACCEPT"
+            and x_proto in ("", "tcp")
+            and dport and sport and dest and src and typ)
 
 
 def apply_network_policy():
-    """Scrive le regole firewall PVE pianificate (con destinazione esplicita).
+    """Scrive le regole firewall PVE pianificate (in+out, dest guest_bind).
 
-    A11: idempotente — se una regola equivalente esiste già, viene marcata
-    applicata senza crearne una copia (nessun duplicato). Se una regola
-    creata non risulta verificabile, viene rimossa (rollback best-effort)."""
-    rules = plan_network_policy()
+    - applica SOLO a risorse con firewall PVE abilitato (altrimenti
+      applied=false con motivo: il firewall di una VM/CT altrui non viene
+      abilitato d'ufficio);
+    - idempotente: regole equivalenti già presenti vengono marcate applied;
+    - rollback best-effort se una regola creata non risulta verificabile."""
+    plan = plan_network_policy()
     failures = []
-    for rule in rules:
-        rule_path = (f"/nodes/{rule['node']}/{rule['type']}/{rule['vmid']}"
+    for entry in plan:
+        if entry.get("revoked"):
+            entry["applied"] = False
+            entry["reason"] = "workload revocato"
+            continue
+        # compatibilità: entry flat (vecchio formato) normalizzata in rules
+        rules = entry.get("rules")
+        if not rules and entry.get("dport"):
+            rules = [{"type": "out", "action": "ACCEPT", "proto": "tcp",
+                      "dport": entry["dport"], "dest": entry.get("dest"),
+                      "comment": entry.get("comment", ""),
+                      "direction": "out"}]
+        if not rules:
+            entry["applied"] = False
+            entry["reason"] = "nessuna regola pianificata"
+            continue
+        enabled = _fw_enabled(entry["node"], entry["type"], entry["vmid"])
+        if not enabled:
+            entry["applied"] = False
+            entry["reason"] = "firewall PVE disabilitato sulla risorsa"
+            continue
+        rule_path = (f"/nodes/{entry['node']}/{entry['type']}/{entry['vmid']}"
                      "/firewall/rules")
-        # 1. elenco regole esistenti
         check = subprocess.run([PVESH, "get", rule_path,
                                 "--output-format", "json"],
                                capture_output=True, text=True)
@@ -269,54 +550,47 @@ def apply_network_policy():
             existing = json.loads(check.stdout) if check.returncode == 0 else []
         except Exception:
             existing = []
-        if any(_rule_equivalent(x, rule) for x in existing
-               if isinstance(x, dict)):
-            # già presente: nessun duplicato
-            rule["applied"] = True
-            continue
-        # 2. creazione
-        r = subprocess.run([PVESH, "create", rule_path,
-                            "--action", "ACCEPT", "--proto", "tcp",
-                            "--dport", str(rule["dport"]),
-                            "--dest", rule["dest"],
-                            "--comment", rule["comment"]],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            rule["applied"] = False
-            rule["error"] = r.stderr.strip() or r.stdout.strip() or "pvesh create fallito"
-            failures.append(rule)
-            continue
-        # 3. verifica della regola appena creata
-        check = subprocess.run([PVESH, "get", rule_path,
-                                "--output-format", "json"],
+        ok_all = True
+        for rule in rules:
+            if any(_rule_equivalent(x, rule) for x in existing
+                   if isinstance(x, dict)):
+                continue
+            args = ["--action", "ACCEPT", "--proto", "tcp",
+                    "--type", rule["type"],
+                    "--comment", rule["comment"]]
+            if "dport" in rule:
+                args += ["--dport", str(rule["dport"]), "--dest", rule["dest"]]
+            else:
+                args += ["--sport", str(rule["sport"]),
+                         "--source", rule["source"]]
+            r = subprocess.run([PVESH, "create", rule_path] + args,
                                capture_output=True, text=True)
-        try:
-            after = json.loads(check.stdout) if check.returncode == 0 else []
-        except Exception:
-            after = []
-        matches = [x for x in after if isinstance(x, dict)
-                   and _rule_equivalent(x, rule)]
-        rule["applied"] = bool(matches)
-        if not rule["applied"]:
-            rule["error"] = "regola non trovata dopo la creazione"
-            # rollback: rimuove la regola appena creata (best-effort)
+            if r.returncode != 0:
+                entry.setdefault("errors", []).append(
+                    f"{rule['direction']}: {r.stderr.strip() or r.stdout.strip()}")
+                ok_all = False
+                continue
+            # verifica della regola appena creata
+            check = subprocess.run([PVESH, "get", rule_path,
+                                    "--output-format", "json"],
+                                   capture_output=True, text=True)
             try:
-                for x in matches or [c for c in after if isinstance(c, dict)
-                                     and str(c.get("comment", "")) == rule["comment"]
-                                     and str(c.get("action", "")).upper() == "ACCEPT"
-                                     and str(c.get("dport")) == str(rule["dport"])]:
-                    if x.get("pos") is not None:
-                        subprocess.run([PVESH, "delete",
-                                        f"{rule_path}/{x['pos']}"],
-                                       capture_output=True, text=True)
+                after = json.loads(check.stdout) if check.returncode == 0 else []
             except Exception:
-                pass
-            failures.append(rule)
+                after = []
+            if not any(_rule_equivalent(x, rule) for x in after
+                       if isinstance(x, dict)):
+                entry.setdefault("errors", []).append(
+                    f"{rule['direction']}: regola non verificabile dopo la creazione")
+                ok_all = False
+        entry["applied"] = ok_all
+        if not ok_all:
+            failures.append(entry)
     if failures:
         raise RuntimeError("applicazione firewall parziale o fallita: " +
-                           "; ".join(f"{f['vmid']}: {f.get('error', 'errore')}"
+                           "; ".join(f"{f['vmid']}: {f.get('errors', '?')}"
                                      for f in failures))
-    return rules
+    return plan
 
 
 def _now():
