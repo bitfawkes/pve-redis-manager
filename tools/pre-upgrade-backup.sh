@@ -11,7 +11,6 @@
 # unit systemd, proxy.secret, configurazioni e dati delle istanze Redis.
 # Non modifica nulla: sola lettura dell'installazione.
 #
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 set -euo pipefail
 

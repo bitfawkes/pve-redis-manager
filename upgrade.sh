@@ -16,7 +16,6 @@
 # I dati Redis (/etc/pve-redis, /var/lib/pve-redis, unit pveredis-*) non
 # vengono MAI toccati né da upgrade.sh né dal rollback.
 #
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 set -euo pipefail
 

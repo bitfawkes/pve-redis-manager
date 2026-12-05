@@ -27,7 +27,6 @@
 # sviluppo (vedi rapporto di verifica). Qui si verifica struttura,
 # installazione, patch, servizi, CLI, persistenza e disinstallazione.
 #
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

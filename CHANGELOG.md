@@ -2,7 +2,22 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
-## [1.4.0] - 2026-12-06
+## [1.4.0] - 2026-12-05
+
+Prima release pubblica stabile dell'integrazione Redis nativa per Proxmox VE.
+
+- **Pubblicazione**: repository `bitfawkes/Proxmox-Redis-Integration`, tag
+  `v1.4.0`. Il badge di versione nei README è allineato alla 1.4.0.
+- **Attribuzione discreta**: rimossa la dicitura in evidenza
+  «Sviluppato e mantenuto da…» dagli header di script e README; l'autore è
+  indicato nella sezione *Autore e riconoscimenti* / *Author and
+  acknowledgements* e nel footer.
+- Versioni precedenti del progetto: 1.0.0 → 1.1.0 (installer A/B/C, rollback,
+  sysctl, persistenza `/run`), 1.2.0 (persistenza, profili, backup,
+  retention), 1.3.0 (rete privata, workload ACL), 1.4.0 (firewall
+  fail-closed, backup pre-upgrade, rollback, test di release).
+
+### Contenuto funzionale della 1.4.0
 
 Release di installazione e aggiornamento sicuro, oltre alle funzionalità di
 firewall fail-closed:

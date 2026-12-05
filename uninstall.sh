@@ -13,7 +13,6 @@
 # l'installazione, SOLO se è stato modificato dall'installer (stato in
 # $PVE_SYS_CONF_DIR/sysctl-overcommit.prev).
 #
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 set -euo pipefail
 

@@ -28,7 +28,6 @@
 #                          /proc/sys scrivibile): file simulato per
 #                          vm.overcommit_memory invece del sysctl reale
 #
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 set -euo pipefail
 

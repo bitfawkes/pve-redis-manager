@@ -2,9 +2,7 @@
 
 > A complete, independent, native **Redis** integration for the **Proxmox VE** web UI.
 
-![Proxmox VE](https://img.shields.io/badge/Proxmox_VE-9.x-orange) ![Debian](https://img.shields.io/badge/Debian-13.x_(trixie)-red) ![License](https://img.shields.io/badge/License-MIT-blue) ![Version](https://img.shields.io/badge/Version-1.1.0-green)
-
-**Developed and maintained by bitfawkes.**
+![Proxmox VE](https://img.shields.io/badge/Proxmox_VE-9.x-orange) ![Debian](https://img.shields.io/badge/Debian-13.x_(trixie)-red) ![License](https://img.shields.io/badge/License-MIT-blue) ![Version](https://img.shields.io/badge/Version-1.4.0-green)
 
 *Independent project: this is not an official Proxmox VE extension. Proxmox VE is a trademark of Proxmox Server Solutions GmbH.*
 
@@ -368,6 +366,6 @@ MIT — see [LICENSE](LICENSE).
 
 ### Credits & Acknowledgements
 
-Developed and maintained by **bitfawkes** · Official repository: [github.com/bitfawkes/Proxmox-Redis-Integration](https://github.com/bitfawkes/Proxmox-Redis-Integration)
+Project and maintenance: bitfawkes · Repository: [github.com/bitfawkes/Proxmox-Redis-Integration](https://github.com/bitfawkes/Proxmox-Redis-Integration)
 
 Thanks to the open-source projects above, their authors and the Proxmox community.

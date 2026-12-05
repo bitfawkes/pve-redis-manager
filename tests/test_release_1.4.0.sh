@@ -15,7 +15,6 @@
 #
 #   bash tests/test_release_1.4.0.sh            esegue tutto
 #   bash tests/test_release_1.4.0.sh -v         con log dettagliati
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 set -uo pipefail
 

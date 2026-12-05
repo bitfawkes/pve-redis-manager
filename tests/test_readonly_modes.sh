@@ -11,7 +11,6 @@
 # che l'impronta sia identica.
 #
 #   bash tests/test_readonly_modes.sh
-# Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
 set -uo pipefail
 
