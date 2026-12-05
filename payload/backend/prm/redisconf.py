@@ -206,6 +206,11 @@ class RedisConf:
         name = name.lower()
         hits = self._index.get(name, [])
         value = str(value)
+        # A05: valore vuoto esplicito (es. 'save ""', 'notify-keyspace-events ""')
+        # deve essere serializzato QUOTATO: senza argomenti Redis rifiuta la riga
+        # ("Bad directive or wrong number of arguments").
+        if value == "":
+            value = '""'
         if hits:
             entry = hits[0]
             indent = re.match(r'^\s*', entry.raw).group(0)

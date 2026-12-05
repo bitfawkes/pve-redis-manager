@@ -27,7 +27,7 @@ from . import lock
 from . import paths
 from .storage import get_store
 
-BACKUP_ROOT = os.path.join(paths.VAR, "backups")
+BACKUP_ROOT = paths.BACKUP_DIR
 
 
 def _now():
@@ -44,6 +44,65 @@ def _sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# LAST_BACKUP — puntatore all'ultimo backup valido
+#
+# BUG CORRETTO (fix 1.2.0): var/LAST_BACKUP puntava a directory di rollback
+# del deploy (var/backup-*), non a un backup istanza. Ora è scritto SOLO dal
+# modulo backup con un percorso relativo verificabile:
+#   backups/<istanza>/<id>
+# lettura e scrittura convalidano sempre l'esistenza della directory, così
+# un puntatore orfano viene riconosciuto e scartato (mai restituito).
+# ---------------------------------------------------------------------------
+def write_last_backup(inst_name, bid):
+    """Registra l'ultimo backup valido (percorso relativo verificato)."""
+    bd = _instance_backup_dir(inst_name, bid)
+    if not os.path.isdir(bd):
+        raise RuntimeError(f"backup '{bid}' di '{inst_name}' non presente "
+                           f"su disco: LAST_BACKUP non aggiornato")
+    rel = os.path.relpath(bd, paths.VAR)
+    tmp = paths.LAST_BACKUP_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(rel + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, paths.LAST_BACKUP_FILE)
+    os.chmod(paths.LAST_BACKUP_FILE, 0o600)
+    return rel
+
+
+def read_last_backup():
+    """Legge il puntatore e lo convalida: mai percorsi non validi."""
+    try:
+        with open(paths.LAST_BACKUP_FILE) as f:
+            rel = f.read().strip()
+    except OSError:
+        return None
+    if not rel:
+        return None
+    # solo percorsi relativi dentro var/backups (mai rollback deploy o /abs)
+    norm = os.path.normpath(rel)
+    if norm.startswith("..") or os.path.isabs(norm) or "/" not in norm:
+        return None
+    parts = norm.split(os.sep)
+    if len(parts) < 2 or parts[0] != "backups":
+        return None
+    if not os.path.isdir(os.path.join(paths.VAR, norm)):
+        return None
+    return {"instance": parts[1], "id": parts[2] if len(parts) > 2 else None,
+            "path": norm}
+
+
+def clear_last_backup_if(inst_name, bid):
+    """Se il puntatore indica il backup rimosso, lo azzera (mai orfani)."""
+    cur = read_last_backup()
+    if cur and cur["instance"] == inst_name and cur["id"] == bid:
+        try:
+            os.unlink(paths.LAST_BACKUP_FILE)
+        except OSError:
+            pass
 
 
 def _cli(inst, *args, timeout=15):
@@ -319,13 +378,22 @@ def create_backup(name, mode="full", comment=""):
                 files[src_name] = {"sha256": _sha256(dst),
                                    "size": os.path.getsize(dst)}
 
+        # dataset atteso (per la verifica post-restore)
+        dataset = _dataset_snapshot(inst)
+
         meta = {
+            "format": 2,
             "instance": name, "id": bid, "created": _now(), "mode": mode,
             "redis_version": inst.get("version"),
             "binary": inst.get("binary"),
             "comment": comment,
             "files": files,
             "triggers": triggers,
+            "persistence": {
+                "aof_included": bool(appendonly),
+                "rdb_included": "dump.rdb" in files,
+            },
+            "dataset": dataset,
         }
         with open(os.path.join(bd, "meta.json"), "w") as f:
             json.dump(meta, f, indent=2, sort_keys=True)
@@ -341,36 +409,99 @@ def create_backup(name, mode="full", comment=""):
             raise RuntimeError("backup non integro dopo la verifica: "
                                + json.dumps(ver, default=str))
 
+        # manifest SHA256SUMS (portabile, oltre a meta.json)
+        with open(os.path.join(bd, "SHA256SUMS"), "w") as f:
+            for fn in sorted(files):
+                f.write(f"{files[fn]['sha256']}  {fn}\n")
+
         _trim_backups(st, name)
+        try:
+            last = write_last_backup(name, bid)
+        except RuntimeError as e:
+            st.log_event("warning", f"istanza '{name}': LAST_BACKUP non "
+                                    f"aggiornato: {e}")
+            last = None
         st.log_event("info", f"istanza '{name}': backup {bid} creato "
                              f"(mode={mode}, {len(files)} file)")
         return {"instance": name, "id": bid, "created": meta["created"],
                 "mode": mode, "files": sorted(files.keys()),
                 "size": sum(f["size"] for f in files.values()),
-                "verified": True}
+                "verified": True, "last_backup": last,
+                "dataset": dataset}
+
+
+def _dataset_snapshot(inst):
+    """Conteggio chiavi/db e DBSIZE dell'istanza (per verifica post-restore)."""
+    try:
+        info = _cli(inst, "INFO", "keyspace", timeout=10)
+        if info.returncode != 0:
+            return None
+        keyspace = {}
+        dbsize = 0
+        for line in info.stdout.splitlines():
+            if ":" not in line or line.startswith("#"):
+                continue
+            db, _, fields = line.partition(":")
+            entry = {}
+            for pair in fields.split(","):
+                k, _, v = pair.partition("=")
+                entry[k.strip()] = v.strip()
+            try:
+                n = int(entry.get("keys", 0))
+            except ValueError:
+                n = 0
+            keyspace[db] = entry
+            dbsize += n
+        return {"dbsize": dbsize, "keyspace": keyspace}
+    except Exception:
+        return None
 
 
 def _trim_backups(st, name):
-    """Retenzione backup per istanza (setting backup_keep, default 7)."""
-    try:
-        keep = int(st.data.get("settings", {}).get("backup_keep", 7))
-    except (TypeError, ValueError):
-        keep = 7
+    """Retenzione backup per istanza.
+
+    Priorità: backup_policy.keep dell'istanza, poi backup_keep globale
+    (default 7). I backup rimossi dalla retention aggiornano LAST_BACKUP
+    se lo indicavano."""
+    inst = st.data["instances"].get(name, {})
+    policy = inst.get("backup_policy") or {}
+    if policy.get("keep") is not None:
+        try:
+            keep = int(policy["keep"])
+        except (TypeError, ValueError):
+            keep = 7
+    else:
+        try:
+            keep = int(st.data.get("settings", {}).get("backup_keep", 7))
+        except (TypeError, ValueError):
+            keep = 7
     if keep < 1:
         keep = 1
     base = os.path.join(BACKUP_ROOT, name)
     if not os.path.isdir(base):
         return
-    entries = sorted((os.path.join(base, e) for e in os.listdir(base)),
-                     key=os.path.getmtime, reverse=True)
+    entries = sorted(
+        (os.path.join(base, e) for e in os.listdir(base)
+         if os.path.isdir(os.path.join(base, e))),
+        key=os.path.getmtime, reverse=True)
+    removed = []
     for old in entries[keep:]:
+        removed.append(os.path.basename(old))
         shutil.rmtree(old, ignore_errors=True)
+    for bid in removed:
+        clear_last_backup_if(name, bid)
+    if removed:
+        st.data.setdefault("logs", []).append({
+            "ts": _now(), "level": "info",
+            "message": f"istanza '{name}': retention backup (keep={keep}) "
+                       f"rimossi {len(removed)}"})
 
 
 def delete_backup(inst_name, bid):
     with lock.locked_store() as st:
         bd, _meta = get_backup(inst_name, bid)
         shutil.rmtree(bd, ignore_errors=True)
+        clear_last_backup_if(inst_name, bid)
         st.log_event("warning", f"istanza '{inst_name}': backup {bid} eliminato")
         return True
 
@@ -443,7 +574,11 @@ def restore_backup(inst_name, bid, target=None, confirm=False,
 
 
 def _restore_to_new(inst_name, bid, target):
-    """Ripristino su una nuova istanza dedicata (mai su istanze esistenti)."""
+    """Ripristino su una nuova istanza dedicata (mai su istanze esistenti).
+
+    Il restore completo (1.2.0) ricrea anche configurazione e utenti ACL del
+    backup sulla nuova istanza, mantenendo l'IDENTITÀ nuova (requirepass e
+    utente default rigenerati, mai ereditati)."""
     with lock.locked_store() as st:
         if target in st.data["instances"]:
             raise RuntimeError(f"target '{target}' già esistente: il ripristino "
@@ -452,34 +587,169 @@ def _restore_to_new(inst_name, bid, target):
         if not src:
             raise RuntimeError(f"istanza sorgente '{inst_name}' non trovata")
         bd, meta = get_backup(inst_name, bid)
-        inst = None
         try:
             from . import instances as I
-            spec = {"name": target, "binary": src.get("binary"),
-                    "version": src.get("version"), "port": None,
-                    "bind": src.get("bind"), "resources": src.get("resources", {}),
+            from .redisconf import RedisConf
+            spec = {"name": target, "binary": meta.get("binary") or src.get("binary"),
+                    "version": meta.get("redis_version") or src.get("version"),
+                    "port": None,
+                    "bind": src.get("bind"),
+                    "resources": src.get("resources", {}),
                     "description": f"restore del backup {bid} di {inst_name}"}
             inst = I._create_locked(st, spec, start=False, enable=False)
+            # 1. configurazione del backup con identità della nuova istanza
+            IDENTITY = ("bind", "port", "dir", "pidfile", "logfile",
+                        "aclfile", "requirepass", "unixsocket",
+                        "supervised", "daemonize")
+            conf_bak = os.path.join(bd, "redis.conf")
+            if os.path.isfile(conf_bak):
+                with open(conf_bak) as f:
+                    bak_conf = RedisConf(text=f.read())
+                # template della NUOVA istanza (identità nuova) letto come
+                # TESTO: non come percorso (bug 1.2.0-rc1 corretto)
+                with open(inst["conf_path"]) as f:
+                    new_conf = RedisConf(text=f.read())
+                # sovrascrive il modello base con le direttive del backup
+                for e in bak_conf.entries:
+                    if e.kind == "directive" and e.name not in IDENTITY \
+                            and e.name != "include":
+                        new_conf.set(e.name, " ".join(e.args))
+                # identità NUOVA: percorsi, porta e requirepass della nuova
+                # istanza (mai le credenziali del backup)
+                for name in IDENTITY:
+                    v = new_conf.get(name)
+                    if v is None:
+                        new_conf.delete(name)
+                new_conf.save(inst["conf_path"])
+                try:
+                    shutil.chown(inst["conf_path"], user="root",
+                                 group=inst["system_user"])
+                    os.chmod(inst["conf_path"], 0o640)
+                except (OSError, LookupError):
+                    pass
+            # 2. utenti ACL del backup (escluso default: resta quello nuovo)
+            acl_bak = os.path.join(bd, "users.acl")
+            if os.path.isfile(acl_bak):
+                with open(acl_bak) as f:
+                    inst["acl_users"] = parse_acl_users(f.read())
+                from . import acl as aclmod
+                aclmod.write_acl_file(target)
+            # 3. dati del backup
             _copy_files(bd, inst["data_dir"], ["dump.rdb", "appendonlydir"])
             I._chown_tree(inst["data_dir"], inst["system_user"])
-            st.save()
+            if src.get("enabled"):
+                inst["enabled"] = True
+                st.save()
+                I.control(target, "enable")
+            else:
+                st.save()
+            # 4. avvio e verifica post-restore (risposta + dataset)
             I.control(target, "start")
             I._wait_ready(inst)
             info = I.live_info(target)
             if not info:
                 raise RuntimeError("verifica post-restore fallita: istanza non risponde")
+            verify = _verify_dataset(target, meta)
             st.log_event("warning", f"istanza '{target}' creata dal backup {bid} "
                                     f"di '{inst_name}'")
             return {"restored": True, "target": target, "source": inst_name,
-                    "backup": bid, "info": {"redis_version": info.get("redis_version"),
-                                            "used_memory_human": info.get("used_memory_human")}}
+                    "backup": bid, "verification": verify,
+                    "info": {"redis_version": info.get("redis_version"),
+                             "used_memory_human": info.get("used_memory_human")}}
         except Exception as e:
             try:
                 if target in st.data["instances"]:
+                    from . import instances as I
                     I._delete_locked(st, target, keep_data=False)
             except Exception:
                 pass
             raise RuntimeError(f"ripristino su '{target}' fallito e annullato: {e}")
+
+
+def _verify_dataset(instance_name, meta):
+    """Confronta il dataset attuale con quello registrato nel backup."""
+    st = get_store()
+    inst = st.data["instances"].get(instance_name)
+    expected = meta.get("dataset")
+    actual = _dataset_snapshot(inst) if inst else None
+    out = {"expected": expected, "actual": actual, "match": None}
+    if expected is None:
+        out["note"] = "dataset atteso non registrato nel backup"
+    elif actual is None:
+        out["note"] = "dataset attuale non leggibile"
+    else:
+        out["match"] = int(expected.get("dbsize", 0)) == int(actual.get("dbsize", 0))
+        if not out["match"]:
+            out["note"] = (f"DBSIZE atteso {expected.get('dbsize')}, "
+                           f"effettivo {actual.get('dbsize')}")
+    return out
+
+
+def parse_acl_users(acl_text):
+    """Parser delle righe utente generate dal manager (formato users.acl).
+
+    Ritorna i dict utente per lo store (password = hash SHA-256, mai in
+    chiaro); la riga dell'utente default viene ignorata: il default della
+    nuova istanza è sempre quello generato con identità propria."""
+    users = []
+    for line in acl_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != "user":
+            continue
+        name = parts[1]
+        if name == "default":
+            continue
+        u = {"name": name, "on": True, "password": None,
+             "keys": [], "channels": [], "commands": "+@all",
+             "selectors": [], "comment": "restored"}
+        idx = 2
+        if idx < len(parts) and parts[idx] == "reset":
+            idx += 1
+        if idx < len(parts) and parts[idx] in ("on", "off"):
+            u["on"] = parts[idx] == "on"
+            idx += 1
+        if idx < len(parts):
+            tok = parts[idx]
+            if tok == "nopass":
+                u["nopass"] = True
+                idx += 1
+            elif len(tok) > 1 and tok[0] in ("#", ">"):
+                u["password"] = tok[1:]
+                idx += 1
+            elif len(tok) == 64 and all(c in "0123456789abcdef" for c in tok):
+                u["password"] = tok
+                idx += 1
+        cmds = []
+        while idx < len(parts):
+            tok = parts[idx]
+            if tok.startswith("~") and len(tok) > 1:
+                u["keys"].append(tok[1:])
+            elif tok.startswith("&") and len(tok) > 1:
+                u["channels"].append(tok[1:])
+            elif tok.startswith("("):
+                sel = {"keys": [], "channels": [], "commands": "+@all"}
+                group = tok[1:]
+                while not group.endswith(")") and idx + 1 < len(parts):
+                    idx += 1
+                    group += " " + parts[idx]
+                for t in group[:-1].split():
+                    if t.startswith("~") and len(t) > 1:
+                        sel["keys"].append(t[1:])
+                    elif t.startswith("&") and len(t) > 1:
+                        sel["channels"].append(t[1:])
+                    else:
+                        sel["commands"] = t
+                u["selectors"].append(sel)
+            else:
+                cmds.append(tok)
+            idx += 1
+        if cmds:
+            u["commands"] = " ".join(cmds)
+        users.append(u)
+    return users
 
 
 def _restore_in_place(inst_name, bid):
@@ -514,10 +784,11 @@ def _restore_in_place(inst_name, bid):
             info = I.live_info(inst_name)
             if not info:
                 raise RuntimeError("verifica post-restore fallita: istanza non risponde")
+            verify = _verify_dataset(inst_name, _meta)
             st.log_event("warning", f"istanza '{inst_name}': ripristinato backup "
                                     f"{bid} (precedente stato in {aside})")
             return {"restored": True, "instance": inst_name, "backup": bid,
-                    "rollback_dir": aside,
+                    "rollback_dir": aside, "verification": verify,
                     "info": {"redis_version": info.get("redis_version"),
                              "used_memory_human": info.get("used_memory_human")}}
         except Exception as e:
@@ -552,3 +823,233 @@ def _copy_files(bd, data_dir, names):
             shutil.copytree(s, d, symlinks=True)
         else:
             shutil.copy2(s, d)
+
+
+# ---------------------------------------------------------------------------
+# Policy backup automatici: systemd timer per istanza (frequenza + retention)
+# ---------------------------------------------------------------------------
+FREQUENCIES = {
+    "hourly": "*-*-* *:17:00",
+    "daily": "*-*-* 03:10:00",
+    "weekly": "Mon *-*-* 03:20:00",
+}
+
+
+def _timer_unit(name):
+    return f"{paths.BACKUP_TIMER_PREFIX}{name}.timer"
+
+
+def _timer_service_unit(name):
+    return f"{paths.BACKUP_TIMER_PREFIX}{name}.service"
+
+
+def _timer_paths(name):
+    return (os.path.join(paths.SYS_UNIT_DIR, _timer_unit(name)),
+            os.path.join(paths.SYS_UNIT_DIR, _timer_service_unit(name)))
+
+
+def get_backup_policy(name):
+    """Policy corrente dell'istanza (con lo stato reale del timer systemd)."""
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            raise RuntimeError(f"istanza '{name}' non trovata")
+        policy = dict(inst.get("backup_policy") or {})
+        policy.setdefault("enabled", False)
+        policy.setdefault("frequency", "daily")
+        policy.setdefault("mode", "full")
+        policy.setdefault("keep", None)
+        policy["timer"] = _timer_unit(name)
+        policy["timer_active"] = _timer_active(name)
+        policy["next_run"] = _next_run(name)
+        return policy
+
+
+def _timer_active(name):
+    r = subprocess.run(["systemctl", "is-active", _timer_unit(name)],
+                       capture_output=True, text=True)
+    return r.stdout.strip() == "active"
+
+
+def _next_run(name):
+    try:
+        r = subprocess.run(
+            ["systemctl", "show", _timer_unit(name),
+             "-p", "NextElapseUSecRealtime", "--value"],
+            capture_output=True, text=True, timeout=5)
+        v = r.stdout.strip()
+        if v and v != "0":
+            import datetime
+            return datetime.datetime.fromtimestamp(
+                int(v) / 1_000_000).strftime("%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        pass
+    return None
+
+
+def validate_policy(spec):
+    freq = str(spec.get("frequency", "daily"))
+    mode = str(spec.get("mode", "full"))
+    if mode not in ("full", "rdb", "aof"):
+        raise RuntimeError(f"modalità backup '{mode}' non valida (full|rdb|aof)")
+    if freq not in FREQUENCIES and not _valid_calendar_spec(freq):
+        raise RuntimeError(
+            f"frequenza '{freq}' non valida (hourly|daily|weekly|OnCalendar=...)")
+    keep = spec.get("keep")
+    if keep is not None:
+        try:
+            keep = int(keep)
+            if keep < 1 or keep > 5000:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise RuntimeError("keep deve essere un intero 1-5000")
+    return {"frequency": freq, "mode": mode,
+            "keep": keep, "enabled": bool(spec.get("enabled", False))}
+
+
+def _valid_calendar_spec(spec):
+    """Accetta specifiche OnCalendar systemd ragionevoli (senza eseguirle)."""
+    if not spec or not isinstance(spec, str) or len(spec) > 256:
+        return False
+    if any(c in spec for c in "\n\r\x00"):
+        return False
+    # formati noti: 'daily', 'Mon..Fri *-*-* 22:00', '*-*-* *:0/15', '00:30'
+    if spec in ("hourly", "daily", "weekly", "monthly", "yearly",
+                "minutely", "quarterly", "semiannually"):
+        return True
+    import re as _re
+    if _re.fullmatch(r"[0-9]{1,2}:[0-9]{2}", spec):
+        return True
+    # una specifica calendario deve contenere almeno un '*' o una cifra
+    # (rifiuta parole arbitrarie come 'boh')
+    if not any(c.isdigit() or c == "*" for c in spec):
+        return False
+    parts = spec.split()
+    for p in parts:
+        if not _re.fullmatch(
+                r"[\w~.,*:/\-]+(?:\(\w+\))?|\d{1,2}:\d{2}", p or ""):
+            return False
+    return bool(parts)
+
+
+def set_backup_policy(name, spec, sync=True):
+    """Salva la policy e (se sync) genera/rimuove il timer systemd."""
+    policy = validate_policy(spec)
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            raise RuntimeError(f"istanza '{name}' non trovata")
+        inst["backup_policy"] = policy
+        st.save()
+        if sync:
+            try:
+                sync_backup_timer(name)
+            except RuntimeError as e:
+                st.log_event("error", f"istanza '{name}': timer backup non "
+                                      f"applicato: {e}")
+                raise
+        st.log_event("info", f"istanza '{name}': policy backup aggiornata "
+                             f"(enabled={policy['enabled']}, "
+                             f"frequency={policy['frequency']}, "
+                             f"mode={policy['mode']}, keep={policy['keep']})")
+        return get_backup_policy(name)
+
+
+def _render_timer_units(name, policy, prm_home):
+    """Genera il contenuto di timer e service (funzione pura, testabile).
+
+    Il service eredita gli override PRM_* attivi (test isolati, unit
+    personalizzate): senza di essi il processo userebbe i prefissi di
+    default e non troverebbe l'istanza corretta."""
+    freq = policy["frequency"]
+    calendar = FREQUENCIES.get(freq, freq)
+    mode = policy["mode"]
+    timer = f"""\
+[Unit]
+Description=Backup automatico Redis istanza {name} (pve-redis-manager)
+
+[Timer]
+OnCalendar={calendar}
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    env_lines = [f"Environment=PRM_HOME={prm_home}"]
+    for k, v in sorted(os.environ.items()):
+        if k.startswith("PRM_") and k != "PRM_HOME" and v:
+            env_lines.append(f"Environment={k}={v}")
+    service = f"""\
+[Unit]
+Description=Esegue il backup pianificato dell'istanza Redis {name}
+
+[Service]
+Type=oneshot
+{"\n".join(env_lines)}
+ExecStart={prm_home}/bin/prm backup run {name} --mode {mode}
+"""
+    return timer, service
+
+
+def sync_backup_timer(name):
+    """Genera/aggiorna/rimuove il timer systemd coerente con la policy."""
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            raise RuntimeError(f"istanza '{name}' non trovata")
+        policy = inst.get("backup_policy") or {}
+        tpath, spath = _timer_paths(name)
+        if not policy.get("enabled"):
+            # disabilitato: rimuove le unit del timer se presenti
+            if os.path.exists(tpath) or os.path.exists(spath):
+                for u in (_timer_unit(name), _timer_service_unit(name)):
+                    subprocess.run(["systemctl", "stop", u],
+                                   capture_output=True)
+                    subprocess.run(["systemctl", "disable", u],
+                                   capture_output=True)
+                for p in (tpath, spath):
+                    if os.path.exists(p):
+                        os.unlink(p)
+                subprocess.run(["systemctl", "daemon-reload"], check=True)
+                st.log_event("info", f"istanza '{name}': timer backup rimosso")
+            return {"timer": _timer_unit(name), "active": False}
+        timer_text, service_text = _render_timer_units(
+            name, policy, paths.PRM_HOME)
+        changed = False
+        for path, text in ((tpath, timer_text), (spath, service_text)):
+            old = ""
+            if os.path.isfile(path):
+                with open(path) as f:
+                    old = f.read()
+            if old != text:
+                tmp = path + ".tmp"
+                with open(tmp, "w") as f:
+                    f.write(text)
+                os.replace(tmp, path)
+                os.chmod(path, 0o644)
+                changed = True
+        if changed:
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "enable", _timer_unit(name)],
+                       capture_output=True, text=True)
+        subprocess.run(["systemctl", "start", _timer_unit(name)],
+                       capture_output=True, text=True)
+        st.log_event("info", f"istanza '{name}': timer backup attivo "
+                             f"({policy['frequency']}, mode={policy['mode']})")
+        return {"timer": _timer_unit(name), "active": _timer_active(name),
+                "next_run": _next_run(name)}
+
+
+def run_backup_once(name, mode=None, comment="timer"):
+    """Esegue subito il backup secondo la policy (usato dal timer e dall'API)."""
+    with lock.locked_store() as st:
+        inst = st.data["instances"].get(name)
+        if not inst:
+            raise RuntimeError(f"istanza '{name}' non trovata")
+        policy = inst.get("backup_policy") or {}
+        mode = mode or policy.get("mode", "full")
+    result = create_backup(name, mode=mode, comment=comment)
+    get_store().log_event("info", f"istanza '{name}': backup schedulato "
+                                  f"eseguito ({mode})")
+    return result
