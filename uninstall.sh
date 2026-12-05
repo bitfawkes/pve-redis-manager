@@ -11,7 +11,7 @@
 #
 # Ripristina inoltre vm.overcommit_memory al valore precedente
 # l'installazione, SOLO se è stato modificato dall'installer (stato in
-# /etc/pve-redis/sysctl-overcommit.prev).
+# $PVE_SYS_CONF_DIR/sysctl-overcommit.prev).
 #
 # Sviluppato e mantenuto da bitfawkes.
 # ============================================================================
@@ -26,11 +26,21 @@ else
 fi
 MODE="${1:-uninstall}"
 OM_FILE="${PRM_OVERCOMMIT_FILE:-/proc/sys/vm/overcommit_memory}"
+# directory di configurazione di sistema (sovrascrivibile solo per test isolati)
+PVE_SYS_CONF_DIR="${PRM_SYS_CONF_DIR:-/etc/pve-redis}"
+PVE_MANAGER_DIR="${PRM_PVE_MANAGER_DIR:-/usr/share/pve-manager}"
+PVE_PERL_DIR="${PRM_PVE_PERL_DIR:-/usr/share/perl5/PVE}"
+SYSTEMD_DIR="${PRM_SYSTEMD_DIR:-/etc/systemd/system}"
+SKIP_UNITS="${PRM_TEST_SKIP_UNITS:-0}"
+SYSCTL_DIR="${PRM_SYSCTL_DIR:-/etc/sysctl.d}"
 
 info() { echo "[pve-redis] $*"; }
 
 # 1. arresto e rimozione servizi
 info "arresto servizi dell'integrazione"
+if [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ]; then
+    info "[test] arresto servizi saltato (PRM_TEST_SKIP_UNITS=1)"
+fi
 systemctl disable --now pve-redis-manager.service \
     pve-redis-ui.path pve-redis-ui.service \
     pve-redis-cert.path pve-redis-cert.service \
@@ -41,34 +51,34 @@ systemctl stop pve-redis-manager.service \
     pve-redis-cert.path pve-redis-cert.service \
     pve-redis-api2.path pve-redis-api2.service \
     2>/dev/null || true
-rm -f /etc/systemd/system/pve-redis-manager.service \
-    /etc/systemd/system/pve-redis-ui.path \
-    /etc/systemd/system/pve-redis-ui.service \
-    /etc/systemd/system/pve-redis-cert.path \
-    /etc/systemd/system/pve-redis-cert.service \
-    /etc/systemd/system/pve-redis-api2.path \
-    /etc/systemd/system/pve-redis-api2.service
+rm -f "$SYSTEMD_DIR"/pve-redis-manager.service \
+    "$SYSTEMD_DIR"/pve-redis-ui.path \
+    "$SYSTEMD_DIR"/pve-redis-ui.service \
+    "$SYSTEMD_DIR"/pve-redis-cert.path \
+    "$SYSTEMD_DIR"/pve-redis-cert.service \
+    "$SYSTEMD_DIR"/pve-redis-api2.path \
+    "$SYSTEMD_DIR"/pve-redis-api2.service
 systemctl daemon-reload
 
 # 1b. timer di backup automatici delle istanze (le istanze e i loro dati
 # restano: si rimuove solo la schedulazione, che dipende dal manager)
 info "rimozione timer di backup automatici (pveredis-backup-*)"
-for t in /etc/systemd/system/pveredis-backup-*.timer; do
+for t in "$SYSTEMD_DIR"/pveredis-backup-*.timer; do
     [ -e "$t" ] || continue
     systemctl disable --now "$(basename "$t")" 2>/dev/null || true
     rm -f "$t"
 done
-rm -f /etc/systemd/system/pveredis-backup-*.service
+rm -f "$SYSTEMD_DIR"/pveredis-backup-*.service
 
 # 2. rimozione file PVE dell'integrazione
 info "rimozione componenti UI e proxy"
-rm -f /usr/share/pve-manager/js/pve-redis.js
-rm -f /usr/share/perl5/PVE/API2/Redis.pm
-rm -f /etc/pve-redis/proxy.secret
+rm -f "$PVE_MANAGER_DIR"/js/pve-redis.js
+rm -f "$PVE_PERL_DIR"/API2/Redis.pm
+rm -f "$PVE_SYS_CONF_DIR/proxy.secret"
 
 # 3. ripristino dei file PVE originali
-TPL="/usr/share/pve-manager/index.html.tpl"
-API2="/usr/share/perl5/PVE/API2.pm"
+TPL="$PVE_MANAGER_DIR/index.html.tpl"
+API2="$PVE_PERL_DIR/API2.pm"
 if [ -f "$PRM_HOME/var/pve-ui/index.html.tpl.orig" ]; then
     cp -a "$PRM_HOME/var/pve-ui/index.html.tpl.orig" "$TPL"
     info "index.html.tpl ripristinato dal backup originale"
@@ -111,7 +121,7 @@ PY
 fi
 
 # 4. ripristino vm.overcommit_memory (solo se modificato dall'installer)
-STATEF="/etc/pve-redis/sysctl-overcommit.prev"
+STATEF="$PVE_SYS_CONF_DIR/sysctl-overcommit.prev"
 if [ -f "$STATEF" ]; then
     prev="$(cat "$STATEF")"
     case "$prev" in
@@ -129,7 +139,7 @@ if [ -f "$STATEF" ]; then
             ;;
     esac
     rm -f "$STATEF"
-    rm -f /etc/sysctl.d/99-redis-overcommit.conf
+    rm -f $SYSCTL_DIR/99-redis-overcommit.conf
     info "configurazione sysctl pve-redis rimossa"
 else
     info "vm.overcommit_memory: nessuna modifica dell'installer da ripristinare"
@@ -150,10 +160,10 @@ fi
 info "==========================================================="
 info "DISINSTALLAZIONE COMPLETATA"
 info "  - servizi e unit systemd rimossi"
-info "  - /usr/share/pve-manager/js/pve-redis.js rimosso"
-info "  - /usr/share/perl5/PVE/API2/Redis.pm rimosso"
+info "  - $PVE_MANAGER_DIR/js/pve-redis.js rimosso"
+info "  - $PVE_PERL_DIR/API2/Redis.pm rimosso"
 info "  - index.html.tpl e API2.pm ripristinati agli originali"
-info "  - /etc/pve-redis/proxy.secret rimosso"
+info "  - $PVE_SYS_CONF_DIR/proxy.secret rimosso"
 info "  - vm.overcommit_memory ripristinato (se modificato dall'installer)"
 info "  - DATI REDIS CONSERVATI: /etc/pve-redis/<istanza>,"
 info "    /var/lib/pve-redis/<istanza>, unit pveredis-<istanza>"

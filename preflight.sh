@@ -56,8 +56,8 @@ fi
 ok "serie pve-manager $MAJOR compatibile (verificata: 9.3.1)"
 
 # 5. ancore per le patch (il vero vincolo di compatibilità)
-TPL="/usr/share/pve-manager/index.html.tpl"
-API2="/usr/share/perl5/PVE/API2.pm"
+TPL="${PRM_PVE_MANAGER_DIR:-/usr/share/pve-manager}/index.html.tpl"
+API2="${PRM_PVE_PERL_DIR:-/usr/share/perl5/PVE}/API2.pm"
 [ -f "$TPL" ] || fatal "index.html.tpl non trovato"
 [ -f "$API2" ] || fatal "API2.pm non trovato"
 grep -q "if (typeof(PVE) === 'undefined') PVE = {};" "$TPL" \
@@ -84,8 +84,12 @@ done
 ok "moduli Perl del proxy presenti (HTTP::Request, JSON, LWP::UserAgent, URI::Escape)"
 
 # 7. pveproxy attivo?
-systemctl is-active pveproxy >/dev/null 2>&1 || fail "pveproxy non attivo"
-ok "pveproxy attivo (porta 8006)"
+if [ "${PRM_SKIP_PVE_CHECKS:-0}" = 1 ]; then
+    ok "[test] pveproxy non verificato (PRM_SKIP_PVE_CHECKS=1)"
+else
+    systemctl is-active pveproxy >/dev/null 2>&1 || fail "pveproxy non attivo"
+    ok "pveproxy attivo (porta 8006)"
+fi
 
 # 8. stato installazione esistente
 if [ -n "${PRM_HOME:-}" ]; then

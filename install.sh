@@ -15,6 +15,7 @@
 #   install.sh --verify      verifica un'installazione esistente (read-only)
 #   install.sh --patch-only  riapplica solo UI + proxy API2 (come le path unit)
 #   install.sh --uninstall   rimozione completa (equivale a uninstall.sh)
+#   install.sh --rollback    ripristina l'ultimo upgrade (backup in var/upgrade-backups)
 #
 # Variabili d'ambiente:
 #   PRM_HOME          directory del manager (default /opt/pve-redis-manager;
@@ -48,6 +49,17 @@ PRM_BRANCH="${PRM_BRANCH:-main}"
 PRM_DRYRUN="${PRM_DRYRUN:-0}"
 SKIP_PVE_CHECKS="${PRM_SKIP_PVE_CHECKS:-0}"
 OM_FILE="${PRM_OVERCOMMIT_FILE:-/proc/sys/vm/overcommit_memory}"
+# Percorsi PVE e systemd: sovrascrivibili SOLO per test isolati in container
+# (default: percorsi reali del nodo). Su un nodo reale restano invariati.
+PVE_MANAGER_DIR="${PRM_PVE_MANAGER_DIR:-/usr/share/pve-manager}"
+PVE_PERL_DIR="${PRM_PVE_PERL_DIR:-/usr/share/perl5/PVE}"
+SYSTEMD_DIR="${PRM_SYSTEMD_DIR:-/etc/systemd/system}"
+# directory di configurazione di sistema (sovrascrivibile solo per test isolati)
+PVE_SYS_CONF_DIR="${PRM_SYS_CONF_DIR:-/etc/pve-redis}"
+SYSCTL_DIR="${PRM_SYSCTL_DIR:-/etc/sysctl.d}"
+# directory (dentro PRM_HOME) dei backup pre-upgrade conservati e ispezionabili
+UPG_BKUP_BASE="$PRM_HOME/var/upgrade-backups"
+KEEP_UPGRADE_BACKUPS="${PRM_KEEP_UPGRADE_BACKUPS:-5}"
 
 MODE="${1:-install}"
 [ "$MODE" = "--dry-run" ] && PRM_DRYRUN=1
@@ -94,6 +106,95 @@ install_file() {
     journal_add "$2"
 }
 
+# --- backup pre-upgrade CONSERVATO (sopravvive all'esecuzione) --------------
+# Prima di ogni upgrade/repair si salva una copia completa dello stato
+# dell'integrazione (codice, GUI, proxy, unit, patch PVE originali e VERSION)
+# in $UPG_BKUP_BASE/<timestamp>. Non contiene MAI dati Redis: /etc/pve-redis e
+# /var/lib/pve-redis non vengono toccati.
+UPG_DIR=""
+pre_upgrade_snapshot() {
+    # $1 = motivo (upgrade|repair)
+    [ "$PRM_DRYRUN" = 1 ] && return 0
+    [ -d "$PRM_HOME" ] || return 0
+    local ts dest f
+    ts="$(date +%Y%m%d-%H%M%S)"
+    dest="$UPG_BKUP_BASE/$ts"
+    mkdir -p "$dest"
+    UPG_DIR="$dest"
+    install -d -m 0750 "$UPG_BKUP_BASE"
+    chmod 0700 "$dest"
+    printf '%s\n' "${1:-upgrade}" > "$dest/REASON"
+    printf '%s\n' "$(id -un)" > "$dest/USER"
+    printf '%s\n' "$PRM_HOME" > "$dest/PRM_HOME"
+    [ -f "$PRM_HOME/VERSION" ] && cp -a "$PRM_HOME/VERSION" "$dest/VERSION.old"
+    [ -f "$REPO_ROOT/payload/VERSION" ] && cp -a "$REPO_ROOT/payload/VERSION" "$dest/VERSION.new"
+    for f in prm bin share requirements.txt VERSION; do
+        [ -e "$PRM_HOME/$f" ] && cp -a "$PRM_HOME/$f" "$dest/$f"
+    done
+    # originali PVE salvati dall'installer (base del rollback UI/proxy)
+    [ -d "$PRM_HOME/var/pve-ui" ] && cp -a "$PRM_HOME/var/pve-ui" "$dest/pve-ui"
+    # unit systemd dell'integrazione
+    mkdir -p "$dest/units"
+    for f in $SYSTEMD_DIR/pve-redis-*.service \
+             $SYSTEMD_DIR/pve-redis-*.path; do
+        [ -e "$f" ] && cp -a "$f" "$dest/units/"
+    done
+    # file PVE correnti (per ripristino preciso)
+    mkdir -p "$dest/pve"
+    [ -f "$PVE_MANAGER_DIR/index.html.tpl" ] && \
+        cp -a "$PVE_MANAGER_DIR/index.html.tpl" "$dest/pve/"
+    [ -f "$PVE_PERL_DIR/API2.pm" ] && \
+        cp -a "$PVE_PERL_DIR/API2.pm" "$dest/pve/"
+    [ -f "$PVE_MANAGER_DIR/js/pve-redis.js" ] && \
+        cp -a "$PVE_MANAGER_DIR/js/pve-redis.js" "$dest/pve/"
+    [ -f "$PVE_PERL_DIR/API2/Redis.pm" ] && \
+        cp -a "$PVE_PERL_DIR/API2/Redis.pm" "$dest/pve/"
+    info "backup pre-upgrade: $dest"
+    # retention: conserva solo gli ultimi N backup di upgrade
+    local n=0 d
+    for d in $(ls -1d "$UPG_BKUP_BASE"/*/ 2>/dev/null | sort -r); do
+        n=$((n + 1))
+        [ "$n" -gt "$KEEP_UPGRADE_BACKUPS" ] || continue
+        [ "$(cd "$d" && pwd)" = "$dest" ] && continue
+        rm -rf "$d"
+    done
+    printf '%s\n' "$UPG_DIR" > "$PRM_HOME/var/LAST_UPGRADE_BACKUP"
+}
+
+upgrade_rollback() {
+    # $1 = directory di backup; ripristina ESATTAMENTE lo stato salvato.
+    local d="$1" f
+    [ -d "$d" ] || { err "backup non trovato: $d"; return 1; }
+    info "ROLLBACK da $d"
+    for f in prm bin share requirements.txt VERSION; do
+        [ -e "$d/$f" ] || continue
+        rm -rf "$PRM_HOME/$f"
+        cp -a "$d/$f" "$PRM_HOME/$f"
+    done
+    if [ -d "$d/units" ]; then
+        cp -a "$d/units/." "$SYSTEMD_DIR/"
+    fi
+    if [ -d "$d/pve" ]; then
+        [ -f "$d/pve/index.html.tpl" ] && \
+            cp -a "$d/pve/index.html.tpl" "$PVE_MANAGER_DIR/index.html.tpl"
+        [ -f "$d/pve/API2.pm" ] && \
+            cp -a "$d/pve/API2.pm" "$PVE_PERL_DIR/API2.pm"
+        [ -f "$d/pve/pve-redis.js" ] && \
+            cp -a "$d/pve/pve-redis.js" "$PVE_MANAGER_DIR/js/pve-redis.js"
+        [ -f "$d/pve/Redis.pm" ] && \
+            cp -a "$d/pve/Redis.pm" "$PVE_PERL_DIR/API2/Redis.pm"
+    fi
+    if [ -d "$d/pve-ui" ]; then
+        mkdir -p "$PRM_HOME/var"
+        rm -rf "$PRM_HOME/var/pve-ui"
+        cp -a "$d/pve-ui" "$PRM_HOME/var/pve-ui"
+    fi
+    systemctl daemon-reload || true
+    info "rollback completato: versione $(cat "$PRM_HOME/VERSION" 2>/dev/null || echo '?')"
+    info "i dati Redis (/etc/pve-redis, /var/lib/pve-redis) NON sono stati toccati"
+    return 0
+}
+
 rollback() {
     info "ROLLBACK automatico per installazione fallita"
     # 1. servizi: ripristina lo stato enable precedente (solo se la fase di
@@ -129,23 +230,25 @@ rollback() {
         else
             echo "$(cat "$JOURNAL.sysctl")" > "$OM_FILE"
         fi
-        rm -f /etc/sysctl.d/99-redis-overcommit.conf
+        rm -f $SYSCTL_DIR/99-redis-overcommit.conf
         info "rollback: vm.overcommit_memory ripristinato"
     fi
     # 4. originali PVE se la patch è stata applicata in questa esecuzione
     if [ -f "$PRM_HOME/var/pve-ui/index.html.tpl.orig" ] && grep -q "^patched$" "$JOURNAL.tpl" 2>/dev/null; then
-        cp -a "$PRM_HOME/var/pve-ui/index.html.tpl.orig" /usr/share/pve-manager/index.html.tpl
+        cp -a "$PRM_HOME/var/pve-ui/index.html.tpl.orig" "$PVE_MANAGER_DIR/index.html.tpl"
         info "rollback: index.html.tpl ripristinato"
     fi
     if [ -f "$PRM_HOME/var/pve-ui/API2.pm.orig" ] && grep -q "^patched$" "$JOURNAL.api2" 2>/dev/null; then
-        cp -a "$PRM_HOME/var/pve-ui/API2.pm.orig" /usr/share/perl5/PVE/API2.pm
+        cp -a "$PRM_HOME/var/pve-ui/API2.pm.orig" "$PVE_PERL_DIR/API2.pm"
         info "rollback: API2.pm ripristinato"
     fi
     systemctl daemon-reload
     systemctl try-reload-or-restart pveproxy 2>/dev/null || true
     info "rollback completato. I dati Redis NON sono stati toccati."
 }
-trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$PRM_DRYRUN" = "0" ] && [ "$MODE" != "--uninstall" ]; then rollback; fi; exit "$rc"' EXIT
+trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$PRM_DRYRUN" = "0" ] \
+    && [ "$MODE" != "--uninstall" ] && [ "$MODE" != "--verify" ] \
+    && [ "$MODE" != "--rollback" ]; then rollback; fi; exit "$rc"' EXIT
 
 # --- rilevamento dello stato (casi A/B/C) -----------------------------------
 hash_tree_matches() {
@@ -172,19 +275,22 @@ integrity_current() {
         cmp -s "$p" "$PRM_HOME/share/patches/$(basename "$p")" || return 1
     done
     [ -f "$PRM_HOME/etc/secret.key" ] || return 1
-    [ -f /etc/pve-redis/proxy.secret ] || return 1
-    cmp -s "$PRM_HOME/share/pve-redis.js" /usr/share/pve-manager/js/pve-redis.js || return 1
-    cmp -s "$PRM_HOME/share/API2/Redis.pm" /usr/share/perl5/PVE/API2/Redis.pm || return 1
-    grep -q "pve-redis.js?ver=$(cat "$PRM_HOME/VERSION")" /usr/share/pve-manager/index.html.tpl || return 1
-    grep -q 'use PVE::API2::Redis;' /usr/share/perl5/PVE/API2.pm || return 1
+    [ -f "$PVE_SYS_CONF_DIR/proxy.secret" ] || return 1
+    cmp -s "$PRM_HOME/share/pve-redis.js" "$PVE_MANAGER_DIR/js/pve-redis.js" || return 1
+    cmp -s "$PRM_HOME/share/API2/Redis.pm" "$PVE_PERL_DIR/API2/Redis.pm" || return 1
+    grep -q "pve-redis.js?ver=$(cat "$PRM_HOME/VERSION")" "$PVE_MANAGER_DIR/index.html.tpl" || return 1
+    grep -q 'use PVE::API2::Redis;' "$PVE_PERL_DIR/API2.pm" || return 1
     local tpl
     for tpl in pve-redis-manager.service pve-redis-ui.path pve-redis-ui.service \
                pve-redis-cert.path pve-redis-cert.service \
                pve-redis-api2.path pve-redis-api2.service; do
+        # nei test isolati le unit non vengono scritte (PRM_TEST_SKIP_UNITS)
+        [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ] && continue
         sed -e "s|@@PRM_HOME@@|$PRM_HOME|g" -e "s|@@MANAGER_PORT@@|$MANAGER_PORT|g" \
-            "$REPO_ROOT/payload/services/$tpl" | cmp -s - "/etc/systemd/system/$tpl" || return 1
+            "$REPO_ROOT/payload/services/$tpl" | cmp -s - "$SYSTEMD_DIR/$tpl" || return 1
     done
-    systemctl is-active pve-redis-manager.service >/dev/null 2>&1 || return 1
+    systemctl is-active pve-redis-manager.service >/dev/null 2>&1 || \
+        [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ] || return 1
     return 0
 }
 
@@ -220,15 +326,19 @@ print_plan() {
     info "  3. backend in $PRM_HOME (prm/, bin/, share/, VERSION, requirements)"
     info "  4. virtualenv Python dedicato + pip -r requirements.txt"
     info "  5. secret.key JWT locale (generato, 0600)"
-    info "  6. /etc/pve-redis/proxy.secret (generato, 0640 root:www-data)"
+    info "  6. $PVE_SYS_CONF_DIR/proxy.secret (generato, 0640 root:www-data)"
     info "  7. sysctl vm.overcommit_memory=1 (persistente, ripristinabile)"
-    info "  8. UI: /usr/share/pve-manager/js/pve-redis.js"
-    info "  9. proxy: /usr/share/perl5/PVE/API2/Redis.pm"
+    info "  8. UI: $PVE_MANAGER_DIR/js/pve-redis.js"
+    info "  9. proxy: $PVE_PERL_DIR/API2/Redis.pm"
     info " 10. patch deterministiche a index.html.tpl e API2.pm (con backup)"
     info " 11. unit systemd (manager + 3 path unit di auto-ripristino)"
     info " 12. attivazione servizi e restart pveproxy"
-    info " 13. verifica finale (API loopback, persistenza restart, proxy, WebUI)"
+    info " 13. verifica finale (API loopback, persistenza, proxy, WebUI)"
     info " 14. report in $PRM_HOME/var/install-report.txt"
+    if [ -f "$PRM_HOME/VERSION" ]; then
+        info "     (caso B: prima delle modifiche viene creato un backup"
+        info "      completo in $UPG_BKUP_BASE/<timestamp>)"
+    fi
 }
 
 # --- passi di installazione --------------------------------------------------
@@ -240,6 +350,14 @@ step_preflight() {
 step_apt() {
     info "--- dipendenze apt ---"
     [ "$PRM_DRYRUN" = 1 ] && { info "(dry-run) apt-get install -y redis-server redis-tools python3-venv openssl"; return; }
+    # SOLO per test isolati in container: le dipendenze sono gia' presenti
+    if [ "${PRM_TEST_SKIP_APT:-0}" = 1 ]; then
+        info "[test] apt saltato (PRM_TEST_SKIP_APT=1): verifica presenza pacchetti"
+        for p in redis-server redis-tools python3-venv openssl; do
+            dpkg -s "$p" >/dev/null 2>&1 || info "[test] $p non installato (accettato in test)"
+        done
+        return 0
+    fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
         redis-server redis-tools python3-venv openssl
@@ -295,7 +413,7 @@ step_venv() {
 step_secrets() {
     info "--- segreti locali ---"
     [ "$PRM_DRYRUN" = 1 ] && { info "(dry-run) generazione secret.key e proxy.secret"; return; }
-    install -d -m 0755 /etc/pve-redis
+    install -d -m 0755 "$PVE_SYS_CONF_DIR"
     install -d -m 0750 "$PRM_HOME/etc"
     if [ ! -f "$PRM_HOME/etc/secret.key" ]; then
         ( umask 077; openssl rand -hex 32 > "$PRM_HOME/etc/secret.key" )
@@ -305,16 +423,16 @@ step_secrets() {
     else
         info "secret.key già presente (conservato)"
     fi
-    if [ ! -f /etc/pve-redis/proxy.secret ]; then
-        ( umask 077; openssl rand -hex 24 > /etc/pve-redis/proxy.secret )
-        chown root:www-data /etc/pve-redis/proxy.secret
-        chmod 0640 /etc/pve-redis/proxy.secret
-        journal_add /etc/pve-redis/proxy.secret
+    if [ ! -f $PVE_SYS_CONF_DIR/proxy.secret ]; then
+        ( umask 077; openssl rand -hex 24 > $PVE_SYS_CONF_DIR/proxy.secret )
+        chown root:www-data $PVE_SYS_CONF_DIR/proxy.secret
+        chmod 0640 $PVE_SYS_CONF_DIR/proxy.secret
+        journal_add $PVE_SYS_CONF_DIR/proxy.secret
         info "proxy.secret generato (0640 root:www-data)"
     else
         # i worker di pveproxy girano come www-data e devono leggerlo
-        chown root:www-data /etc/pve-redis/proxy.secret
-        chmod 0640 /etc/pve-redis/proxy.secret
+        chown root:www-data $PVE_SYS_CONF_DIR/proxy.secret
+        chmod 0640 $PVE_SYS_CONF_DIR/proxy.secret
         info "proxy.secret già presente (permessi riallineati)"
     fi
 }
@@ -328,19 +446,18 @@ step_sysctl() {
         info "vm.overcommit_memory già = 1 (nessuna modifica)"
         return 0
     fi
-    mkdir -p /etc/pve-redis
+    mkdir -p "$PVE_SYS_CONF_DIR"
     # stato per l'uninstaller: valore precedente da ripristinare
-    echo "$cur" > /etc/pve-redis/sysctl-overcommit.prev
-    journal_add /etc/pve-redis/sysctl-overcommit.prev
-    echo "$cur" > "$JOURNAL.sysctl"
-    cat > /etc/sysctl.d/99-redis-overcommit.conf <<'EOF'
+    echo "$cur" > $PVE_SYS_CONF_DIR/sysctl-overcommit.prev
+    journal_add $PVE_SYS_CONF_DIR/sysctl-overcommit.prev
+    echo "$cur" > "$JOURNAL.sysctl"    mkdir -p "$SYSCTL_DIR"    cat > $SYSCTL_DIR/99-redis-overcommit.conf <<'EOF'
 # pve-redis-integration: memory overcommit necessario per
 # BGSAVE/BGREWRITEAOF/replica senza warning (fork RDB)
 vm.overcommit_memory = 1
 EOF
-    journal_add /etc/sysctl.d/99-redis-overcommit.conf
+    journal_add $SYSCTL_DIR/99-redis-overcommit.conf
     if [ "$OM_FILE" = "/proc/sys/vm/overcommit_memory" ]; then
-        sysctl -p /etc/sysctl.d/99-redis-overcommit.conf >/dev/null
+        sysctl -p $SYSCTL_DIR/99-redis-overcommit.conf >/dev/null
     else
         # SOLO per test in ambiente isolato (PRM_OVERCOMMIT_FILE)
         echo "1" > "$OM_FILE"
@@ -351,22 +468,23 @@ EOF
 step_pve_files() {
     info "--- componenti UI e proxy PVE ---"
     [ "$PRM_DRYRUN" = 1 ] && { info "(dry-run) copia pve-redis.js e Redis.pm + patch"; return; }
+    mkdir -p "$PVE_MANAGER_DIR/js" "$PVE_PERL_DIR/API2"
     install_file "$PRM_HOME/share/pve-redis.js" \
-        /usr/share/pve-manager/js/pve-redis.js 0644
+        "$PVE_MANAGER_DIR/js/pve-redis.js" 0644
     install_file "$PRM_HOME/share/API2/Redis.pm" \
-        /usr/share/perl5/PVE/API2/Redis.pm 0644
+        "$PVE_PERL_DIR/API2/Redis.pm" 0644
     info "pve-redis.js e Redis.pm installati"
 
     VERSION="$(cat "$PRM_HOME/VERSION")"
     mkdir -p "$PRM_HOME/var/pve-ui"
     out=$(python3 "$PRM_HOME/share/patches/patch-index-html.py" \
-        /usr/share/pve-manager/index.html.tpl "$VERSION" \
+        "$PVE_MANAGER_DIR/index.html.tpl" "$VERSION" \
         "$PRM_HOME/var/pve-ui/index.html.tpl.orig" 2>&1) || {
         err "patch index.html.tpl fallita: $out"; exit 2; }
     echo "$out" > "$JOURNAL.tpl"
     info "index.html.tpl: $out"
     out=$(python3 "$PRM_HOME/share/patches/patch-api2.pm.py" \
-        /usr/share/perl5/PVE/API2.pm \
+        "$PVE_PERL_DIR/API2.pm" \
         "$PRM_HOME/var/pve-ui/API2.pm.orig" 2>&1) || {
         err "patch API2.pm fallita: $out"; exit 2; }
     echo "$out" > "$JOURNAL.api2"
@@ -376,6 +494,11 @@ step_pve_files() {
 step_units() {
     info "--- unit systemd ---"
     [ "$PRM_DRYRUN" = 1 ] && { info "(dry-run) scrittura unit systemd"; return; }
+    if [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ]; then
+        info "[test] scrittura unit saltata (PRM_TEST_SKIP_UNITS=1)"
+        return 0
+    fi
+    mkdir -p "$SYSTEMD_DIR"
     local tpl
     for tpl in pve-redis-manager.service pve-redis-ui.path pve-redis-ui.service \
                pve-redis-cert.path pve-redis-cert.service \
@@ -383,18 +506,18 @@ step_units() {
         sed -e "s|@@PRM_HOME@@|$PRM_HOME|g" \
             -e "s|@@MANAGER_PORT@@|$MANAGER_PORT|g" \
             "$REPO_ROOT/payload/services/$tpl" \
-            > "/etc/systemd/system/$tpl.new"
-        if [ -f "/etc/systemd/system/$tpl" ] && \
-            cmp -s "/etc/systemd/system/$tpl.new" "/etc/systemd/system/$tpl"; then
-            rm -f "/etc/systemd/system/$tpl.new"
+            > "$SYSTEMD_DIR/$tpl.new"
+        if [ -f "$SYSTEMD_DIR/$tpl" ] && \
+            cmp -s "$SYSTEMD_DIR/$tpl.new" "$SYSTEMD_DIR/$tpl"; then
+            rm -f "$SYSTEMD_DIR/$tpl.new"
             continue
         fi
-        if [ -f "/etc/systemd/system/$tpl" ]; then
-            backup_file "/etc/systemd/system/$tpl"
+        if [ -f "$SYSTEMD_DIR/$tpl" ]; then
+            backup_file "$SYSTEMD_DIR/$tpl"
         fi
-        mv "/etc/systemd/system/$tpl.new" "/etc/systemd/system/$tpl"
-        chmod 0644 "/etc/systemd/system/$tpl"
-        journal_add "/etc/systemd/system/$tpl"
+        mv "$SYSTEMD_DIR/$tpl.new" "$SYSTEMD_DIR/$tpl"
+        chmod 0644 "$SYSTEMD_DIR/$tpl"
+        journal_add "$SYSTEMD_DIR/$tpl"
     done
     systemctl daemon-reload
     info "unit systemd scritte"
@@ -403,6 +526,11 @@ step_units() {
 step_activate() {
     info "--- attivazione ---"
     [ "$PRM_DRYRUN" = 1 ] && { info "(dry-run) enable servizi + restart pveproxy"; return; }
+    if [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ]; then
+        info "[test] attivazione servizi saltata (PRM_TEST_SKIP_UNITS=1)"
+        : > "$JOURNAL.units"
+        return 0
+    fi
     : > "$JOURNAL.units"
     local u
     for u in pve-redis-manager.service pve-redis-ui.path \
@@ -424,7 +552,32 @@ step_verify() {
     # $1 = "with-restart" (dopo installazione) oppure vuoto (read-only)
     info "--- verifica finale ---"
     [ "$PRM_DRYRUN" = 1 ] && { info "(dry-run) verifica saltata"; return 0; }
+    # SOLO per test: guasto indotto per esercitare il rollback automatico
+    if [ "${PRM_TEST_FORCE_VERIFY_FAIL:-0}" = 1 ]; then
+        err "[test] guasto indotto in verifica (PRM_TEST_FORCE_VERIFY_FAIL=1)"
+        return 1
+    fi
     local ok=1
+    if [ "${PRM_TEST_SKIP_UNITS:-0}" = 1 ]; then
+        info "  [test] verifica servizi/API saltata (PRM_TEST_SKIP_UNITS=1)"
+        info "  [test] verifica struttura file dell'installazione"
+        local miss=0
+        for f in "$PRM_HOME/VERSION" "$PRM_HOME/prm/__init__.py" \
+                 "$PRM_HOME/share/pve-redis.js" \
+                 "$PRM_HOME/share/API2/Redis.pm" \
+                 "$PVE_MANAGER_DIR/js/pve-redis.js" \
+                 "$PVE_PERL_DIR/API2/Redis.pm" \
+                 "$PVE_SYS_CONF_DIR/proxy.secret" \
+                 "$PRM_HOME/etc/secret.key"; do
+            [ -e "$f" ] || { err "  mancante: $f"; miss=1; }
+        done
+        grep -q 'pve-redis.js?ver=' "$PVE_MANAGER_DIR/index.html.tpl" \
+            || { err "  tag GUI assente in index.html.tpl"; miss=1; }
+        grep -q 'use PVE::API2::Redis;' "$PVE_PERL_DIR/API2.pm" \
+            || { err "  route API2 assente"; miss=1; }
+        [ "$miss" = 0 ] && info "  struttura installazione completa" || ok=0
+        return $((1 - ok))
+    fi
     if [ "${1:-}" = "with-restart" ]; then
         info "  persistenza: riavvio pve-redis-manager..."
         systemctl restart pve-redis-manager.service
@@ -514,6 +667,18 @@ case "$MODE" in
     --uninstall)
         bash "$REPO_ROOT/uninstall.sh"
         ;;
+    --rollback)
+        # ripristina l'ultimo upgrade (o la directory indicata con PRM_ROLLBACK_FROM)
+        d="${PRM_ROLLBACK_FROM:-}"
+        if [ -z "$d" ] && [ -f "$PRM_HOME/var/LAST_UPGRADE_BACKUP" ]; then
+            d="$(cat "$PRM_HOME/var/LAST_UPGRADE_BACKUP")"
+        fi
+        if [ -z "$d" ] && [ -d "$UPG_BKUP_BASE" ]; then
+            d="$(ls -1d "$UPG_BKUP_BASE"/*/ 2>/dev/null | sort -r | head -1)"
+        fi
+        [ -n "$d" ] || { err "nessun backup di upgrade disponibile in $UPG_BKUP_BASE"; exit 1; }
+        upgrade_rollback "${d%/}"
+        ;;
     install)
         print_plan
         verify_payload
@@ -556,6 +721,8 @@ case "$MODE" in
             [ -n "$BKUP_ROOT" ] && rm -rf "$(dirname "$BKUP_ROOT")" || true
             exit 0
         fi
+        # backup pre-upgrade conservato e ispezionabile (solo casi B)
+        pre_upgrade_snapshot "$INSTALL_CASE"
         step_apt
         step_backend
         step_venv
@@ -570,7 +737,7 @@ case "$MODE" in
         [ -n "$BKUP_ROOT" ] && rm -rf "$(dirname "$BKUP_ROOT")" || true
         ;;
     *)
-        echo "uso: $0 [install|--dry-run|--verify|--patch-only|--uninstall]" >&2
+        echo "uso: $0 [install|--dry-run|--verify|--patch-only|--uninstall|--rollback]" >&2
         exit 2
         ;;
 esac
