@@ -324,7 +324,9 @@ def rotate_workload_password(vmid):
 
 
 def workload_status(vmid):
-    """Stato completo del workload: binding, ACL effettivi, connessioni."""
+    """Stato completo del workload: binding, ACL effettivi, connessioni,
+    stato di enforcement del firewall (fail-closed)."""
+    from . import fwstatus
     vmid = str(vmid)
     with lock.locked_store() as st:
         b = st.data.get("workloads", {}).get(vmid)
@@ -339,6 +341,7 @@ def workload_status(vmid):
             conns = instances.connections(b["instance"])
         except Exception:
             conns = {}
+        security = fwstatus.security_state([vmid])
         return {
             "vmid": vmid, "username": b["username"],
             "instance": b["instance"], "revoked": b.get("revoked", False),
@@ -351,15 +354,17 @@ def workload_status(vmid):
             "instance_connections": conns.get("total"),
             "rejected_connections": conns.get("rejected_connections"),
             "updated": b.get("updated"),
+            **security,
         }
 
 
 def check_connectivity(vmid, timeout=4):
-    """Test TCP REALE verso l'endpoint Redis dal workload stesso.
-
-    LXC: pct exec con bash /dev/tcp. QEMU: qm guest exec (richiede il guest
-    agent nell'immagine). Ritorna {reachable, method, detail}: non si limita
-    a controllare la configurazione, verifica il percorso di rete reale."""
+    # Test TCP REALE verso l'endpoint Redis dal workload stesso.
+    # Fail-closed: la risposta include sempre lo stato del firewall; se il
+    # firewall e BLOCKED (o l'enforcement non e dimostrabile) secure e False
+    # anche quando il TCP risponde, cosi una connessione raggiungibile
+    # grazie a un firewall NON applicato non viene mai dichiarata protetta.
+    from . import fwstatus
     vmid = str(vmid)
     st = get_store()
     b = st.data.get("workloads", {}).get(vmid)
@@ -372,9 +377,10 @@ def check_connectivity(vmid, timeout=4):
     if not host:
         raise RuntimeError(f"istanza '{b['instance']}': nessun bind guest "
                            f"(guest_bind assente e bind loopback)")
+    security = fwstatus.security_state([int(vmid)])
     if b.get("revoked"):
         return {"reachable": False, "method": "skipped",
-                "detail": "workload revocato (ACL off)"}
+                "detail": "workload revocato (ACL off)", **security}
     for res in pve_resources():
         if str(res.get("vmid")) == vmid:
             rtype, node = res["type"], res["node"]
@@ -388,9 +394,10 @@ def check_connectivity(vmid, timeout=4):
                             f"timeout {int(timeout)} bash -c "
                             f"\"exec 3<>/dev/tcp/{host}/{port}\" 2>/dev/null"],
                            capture_output=True, text=True, timeout=timeout + 10)
-        return {"reachable": r.returncode == 0, "method": "pct exec",
-                "host": host, "port": port,
-                "detail": (r.stderr or "").strip()[-200:] or None}
+        result = {"reachable": r.returncode == 0, "method": "pct exec",
+                  "host": host, "port": port,
+                  "detail": (r.stderr or "").strip()[-200:] or None}
+        return {**result, **security}
     # QEMU: richiede qemu-guest-agent
     r = subprocess.run(
         ["qm", "guest", "exec", vmid, "--", "bash", "-c", check],
@@ -398,18 +405,19 @@ def check_connectivity(vmid, timeout=4):
     if r.returncode != 0:
         return {"reachable": None, "method": "qm guest exec",
                 "detail": "guest agent non disponibile nella VM",
-                "host": host, "port": port}
+                "host": host, "port": port, **security}
     import json as _json
     try:
         data = _json.loads(r.stdout)
         exited = data.get("exited") or (data.get("exitcode", 0) == 0)
         return {"reachable": bool(exited), "method": "qm guest exec",
                 "host": host, "port": port,
-                "detail": (data.get("err-data") or "").strip()[-200:] or None}
+                "detail": (data.get("err-data") or "").strip()[-200:] or None,
+                **security}
     except Exception:
         return {"reachable": None, "method": "qm guest exec",
                 "detail": "risposta guest exec non interpretabile",
-                "host": host, "port": port}
+                "host": host, "port": port, **security}
 
 
 def regenerate_workload_acls():
@@ -442,14 +450,11 @@ def regenerate_workload_acls():
 
 
 def plan_network_policy():
-    """Policy di rete: regole firewall PVE pianificate per ogni workload.
-
-    Per il guest firewall PVE servono DUE regole:
-    - output: ACCEPT tcp dport <porta> dest <guest_bind>   (guest -> Redis)
-    - input:  ACCEPT tcp sport <porta> source <guest_bind> (risposte Redis)
-    La destinazione è l'endpoint guest REALE dell'istanza (guest_bind),
-    mai 127.0.0.1 (irraggiungibile dalle VM). Sola pianificazione: nessun
-    effetto sul firewall finché non viene applicata."""
+    # Policy di rete: regole firewall PVE pianificate per ogni workload.
+    # Due regole per guest: output ACCEPT tcp dport <porta> dest <guest_bind>
+    # e input ACCEPT tcp sport <porta> source <guest_bind>.
+    # Destinazione = endpoint guest reale (mai 127.0.0.1).
+    # Sola pianificazione: nessun effetto finche non viene applicata.
     out = []
     for r in pve_resources():
         vmid = str(r["vmid"])
@@ -480,7 +485,7 @@ def plan_network_policy():
 
 
 def _fw_enabled(node, rtype, vmid):
-    """Firewall PVE abilitato per la risorsa? (pvesh, sola lettura)."""
+    # Firewall PVE abilitato per la risorsa? (pvesh, sola lettura)
     r = subprocess.run(
         [PVESH, "get", f"/nodes/{node}/{rtype}/{vmid}/firewall/options",
          "--output-format", "json"],
@@ -494,11 +499,8 @@ def _fw_enabled(node, rtype, vmid):
 
 
 def _rule_equivalent(x, rule):
-    """Confronto semantico tra una regola firewall PVE e la regola pianificata.
-
-    'proto' assente nella risposta PVE è tollerato (equivalenza wildcard):
-    la regola pianificata è comunque TCP verso la porta/destinazione date.
-    'type' (in/out) è richiesto dall'API PVE e confrontato quando presente."""
+    # Equivalenza semantica di una regola firewall PVE: proto assente tollerato
+    # (wildcard); type (in/out) richiesto dall'API e confrontato se presente.
     x_proto = str(x.get("proto", "")).lower()
     dport = str(x.get("dport")) == str(rule.get("dport"))
     sport = str(x.get("sport")) == str(rule.get("sport"))
@@ -511,13 +513,8 @@ def _rule_equivalent(x, rule):
 
 
 def apply_network_policy():
-    """Scrive le regole firewall PVE pianificate (in+out, dest guest_bind).
-
-    - applica SOLO a risorse con firewall PVE abilitato (altrimenti
-      applied=false con motivo: il firewall di una VM/CT altrui non viene
-      abilitato d'ufficio);
-    - idempotente: regole equivalenti già presenti vengono marcate applied;
-    - rollback best-effort se una regola creata non risulta verificabile."""
+    # Regole firewall PVE pianificate (in+out, dest guest_bind) applicate.
+    # Solo risorse con firewall abilitato; idempotente; verifica post-creazione.
     plan = plan_network_policy()
     failures = []
     for entry in plan:
@@ -583,9 +580,24 @@ def apply_network_policy():
                 entry.setdefault("errors", []).append(
                     f"{rule['direction']}: regola non verificabile dopo la creazione")
                 ok_all = False
+        entry["configured"] = ok_all
         entry["applied"] = ok_all
         if not ok_all:
             failures.append(entry)
+
+    # FAIL-CLOSED: "applied" (accettata da pvesh) NON significa "enforced".
+    # Si interroga il ruleset effettivo e si aggiorna firewally/enforced/secure.
+    from . import fwstatus
+    checked = fwstatus.security_state([int(e["vmid"]) for e in plan
+                                       if e.get("applied")])
+    for entry in plan:
+        entry["firewall_status"] = checked["firewall_status"]
+        entry["enforced"] = bool(entry.get("applied") and
+                                  checked["enforced"])
+        entry["secure"] = bool(entry["enforced"] and checked["secure"])
+        if entry.get("applied") and not entry["enforced"]:
+            entry["reason"] = ("regole accettate da PVE ma non applicate/"
+                                "verificate nel ruleset: " + (checked["reason"] or ""))
     if failures:
         raise RuntimeError("applicazione firewall parziale o fallita: " +
                            "; ".join(f"{f['vmid']}: {f.get('errors', '?')}"

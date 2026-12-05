@@ -20,6 +20,7 @@ from . import backup as backupmod
 from . import caps as capslib
 from . import change as changemod
 from . import directives as D
+from . import fwstatus as fwmod
 from . import health as healthmod
 from . import instances as instmod
 from . import lock
@@ -790,12 +791,14 @@ def profile_apply(name: str, body: dict, p=Depends(require_admin)):
 # ---------------------------------------------------------------------------
 @app.get("/api/v1/instances/{name}/persistence")
 def instance_persistence(name: str, p=Depends(require_auth)):
-    """Conformità del profilo dichiarato + salute persistenza dell'istanza."""
+    """Conformità profilo + salute persistenza + stato firewall workload."""
     try:
         instmod.get_instance(name)
         return {
             "conformance": profmod.check_profile_conformance(name),
             "health": healthmod.check(name),
+            "firewall": fwmod.security_state(
+                fwmod.vmids_for_instance(name)),
         }
     except RuntimeError as e:
         return err(e, 404)
@@ -814,6 +817,22 @@ def instance_latency(name: str, p=Depends(require_auth)):
 def persistence_alerts(p=Depends(require_auth)):
     """Ultimi allarmi di persistenza registrati dal collettore metriche."""
     return {"alerts": metricsmod.list_alerts()}
+
+
+# ---------------------------------------------------------------------------
+# Stato di enforcement del firewall (fail-closed)
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/firewall/status")
+def firewall_status(vmids: str | None = None, p=Depends(require_auth)):
+    """Stato firewall del nodo; con vmids (es. '1300,1301') verifica anche
+    la presenza delle regole per-guest nel ruleset effettivo."""
+    ids = []
+    if vmids:
+        try:
+            ids = [int(x) for x in vmids.split(",") if x.strip()]
+        except ValueError:
+            return err(RuntimeError("vmids deve essere una lista di interi"))
+    return fwmod.status(ids)
 
 
 # ---------------------------------------------------------------------------
@@ -881,9 +900,17 @@ def workload_regenerate(p=Depends(require_admin)):
 
 @app.get("/api/v1/workloads/network-policy")
 def workload_network(p=Depends(require_auth)):
-    """B07: solo pianificazione (GET idempotente, nessun effetto)."""
+    """B07: solo pianificazione (GET idempotente, nessun effetto), con lo
+    stato di enforcement effettivo (fail-closed)."""
     try:
-        return wlmod.plan_network_policy()
+        plan = wlmod.plan_network_policy()
+        security = fwmod.security_state(
+            [int(e["vmid"]) for e in plan])
+        for e in plan:
+            e.update({k: security[k] for k in
+                      ("firewall_status", "enforced", "secure",
+                       "reason", "checked_at")})
+        return {"plan": plan, "firewall": security}
     except RuntimeError as e:
         return err(e)
 

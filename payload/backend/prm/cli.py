@@ -37,6 +37,16 @@ def cmd_caps(args):
         _out(capslib.list_reports())
 
 
+def cmd_firewall(args):
+    from . import fwstatus
+    try:
+        ids = [int(x) for x in (args.vmids or "").split(",") if x.strip()]
+        _out(fwstatus.status(ids) if ids else fwstatus.status())
+    except Exception as e:
+        _out({"error": str(e)})
+        raise SystemExit(1)
+
+
 def cmd_instance(args):
     from . import instances as I
     try:
@@ -329,6 +339,11 @@ def build_parser():
                     choices=["full", "rdb", "aof"])
     bp.add_argument("--keep", type=int)
     bp.set_defaults(fn=cmd_backup)
+
+    fp = sub.add_parser("firewall")
+    fp.add_argument("action", choices=["status"])
+    fp.add_argument("--vmids", help="es. 1300,1301: verifica regole per-guest")
+    fp.set_defaults(fn=cmd_firewall)
     return p
 
 
