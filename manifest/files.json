@@ -5,7 +5,7 @@
     "/root/pve-redis-manager/requirements.txt": "file 0644",
     "/root/pve-redis-manager/bin/prm": "exec 0755 (CLI)",
     "/root/pve-redis-manager/bin/prm-ui-patch": "exec 0755 (riapplica UI/API2 dopo aggiornamenti PVE)",
-    "/root/pve-redis-manager/prm/": "pacchetto Python completo (22 moduli, inclusi health.py)",
+    "/root/pve-redis-manager/prm/": "pacchetto Python completo (21 moduli, inclusi health.py)",
     "/root/pve-redis-manager/share/pve-redis.js": "file 0644 (UI ExtJS, sorgente)",
     "/root/pve-redis-manager/share/API2/Redis.pm": "file 0644 (proxy Perl, sorgente)",
     "/root/pve-redis-manager/share/patches/": "patch deterministiche index.html.tpl e API2.pm",
@@ -47,6 +47,7 @@
     "/etc/tmpfiles.d/pve-redis.conf (persistenza /run dopo i riavvii)",
     "/etc/systemd/system/pveredis-<istanza>.service",
     "/etc/systemd/system/pveredis-backup-<istanza>.timer + .service (backup automatici, policy per istanza)",
+    "guest_bind opzionale su IP privato del nodo (bind multiplo nel redis.conf)",
     "utente di sistema rds-<istanza>, gruppo redismgr"
   ],
   "runtime_created_by_installer": [
@@ -58,5 +59,5 @@
     "$PRM_HOME/var/LAST_BACKUP (puntatore ultimo backup valido, gestito dal manager)",
     "/var/log/pve-redis-install.log (log dell'installer)"
   ],
-  "integration_version": "1.2.0"
+  "integration_version": "1.3.0"
 }

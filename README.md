@@ -210,6 +210,43 @@ temporanee isolate: profili, persistenza dopo restart, kill -9 con recovery
 AOF/RDB, backup/checksum/restore, retention, timer, spazio insufficiente,
 errori di scrittura, drift, latenza p50/p95/p99).
 
+## Rete privata e workload VM/LXC (1.3.0)
+
+Le istanze Redis restano un **servizio nativo sull'host** e possono essere
+raggiunte dai guest autorizzati SOLO su reti private:
+
+- **`guest_bind`**: secondo bind opzionale sull'istanza (es. IP del nodo su
+  vmbr1): `bind 127.0.0.1 <ip-privato>` nel `redis.conf`. Vengono rifiutati
+  `0.0.0.0`, IP pubblici e IP non assegnati a interfacce locali: Redis non
+  viene mai esposto su Internet. Applicabile in creazione
+  (`prm instance create --guest-bind <ip>`, campo dedicato nella GUI) e via
+  `PUT /instances/{name}`.
+- **Workload VM/LXC** (card "Workload PVE"): ogni VM/CT autorizzato riceve
+  identità Redis unica (utente `w<vmid>`, password indipendente, pattern
+  chiavi, canali Pub/Sub) gestita per istanza.
+- **Permessi least-privilege**: preset `rw`, `ro`, `pubsub` o comandi
+  custom; `+@all` non è mai più il default e `@admin`/`@dangerous`/comandi
+  pericolosi (`flushall`, `keys`, `save`, …) sono negati esplicitamente.
+  I binding legacy mantengono i propri comandi finché non vengono
+  riconfigurati.
+- **Revoca immediata** (`POST /workloads/{vmid}/revoke`, pulsante in GUI):
+  l'utente ACL viene spento a caldo senza cancellare il binding;
+  `restore` lo riaccende; `rotate` rigenera la password.
+- **Firewall PVE coerente**: `GET/POST /workloads/network-policy(/apply)`
+  pianifica e applica sul guest firewall le regole `in`+`out` (TCP verso
+  l'endpoint `guest_bind`), solo su risorse con firewall abilitato (non
+  viene mai abilitato d'ufficio il firewall di VM/CT altrui).
+- **Verifica reale**: `POST /workloads/{vmid}/check` esegue un test TCP
+  DAL workload (pct exec / qm guest exec), non si limita alla
+  configurazione; `GET /workloads/{vmid}` mostra connessioni attive,
+  rifiuti e endpoint; `GET /instances/{name}/connections` e
+  `GET /instances/{name}/acl/log` espongono connessioni per utente ACL,
+  connessioni rifiutate ed errori di risposta.
+
+Test di riferimento: `tests/net_isolated.sh` (VM + 2 LXC temporanei reali:
+connessione autorizzata, negazioni ACL, isolamento chiavi, revoca,
+rotazione, restart, link_down, firewall).
+
 ## Backup e rollback
 
 - Prima di ogni patch, l'installer salva gli originali in `$PRM_HOME/var/pve-ui/*.orig`.

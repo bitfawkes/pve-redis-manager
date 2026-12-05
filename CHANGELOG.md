@@ -2,6 +2,41 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.3.0] - 2026-12-05
+
+Rete privata, connettività VM/LXC e ACL workload:
+
+- **guest_bind**: secondo bind privato per istanza (`bind 127.0.0.1 <ip>`);
+  validazione rigorosa (0.0.0.0, IP pubblici e IP non locali rifiutati);
+  applicabile in creazione, via `PUT /instances/{name}` e dalla GUI; il
+  manager espone `guest_endpoint()` per l'accesso guest reale.
+- **Workload least-privilege**: preset `rw`/`ro`/`pubsub` + comandi custom
+  validati; default dei nuovi workload `rw` (mai più `+@all -@admin`);
+  rimosso `-@slow` dai preset (in Redis 8 `SET` appartiene a `@slow`),
+  comandi pericolosi negati esplicitamente; binding legacy preservati.
+- **Ciclo di vita completo**: `revoke` (utente ACL spento a caldo, binding
+  conservato), `restore`, `rotate` (password rigenerata e applicata),
+  `unset`; API `POST /workloads/{vmid}/{revoke,restore,rotate,check}`,
+  `GET /workloads/{vmid}`, `GET /workloads/permissions`; CLI
+  `prm workload status/revoke/restore/rotate/check` e `--password`/`--perms`.
+- **Network policy corretta**: destinazione = `guest_bind` (mai 127.0.0.1),
+  regole `in`+`out` con `type` richiesto dall'API PVE, applicazione solo su
+  risorse con firewall abilitato, idempotente e verificata.
+- **Verifica di connettività reale**: `check_connectivity` esegue un test
+  TCP DAL workload (`pct exec` per LXC, `qm guest exec` per QEMU).
+- **Metriche connessioni/ACL**: `GET /instances/{name}/connections`
+  (connessioni per utente ACL, rifiuti, errori), `GET /instances/{name}/acl/log`
+  (violazioni ACL), colonne `rejected`/`errors` nelle serie metriche.
+- GUI: card Workload con permessi preset, revoca/ripristino, test di
+  connessione e stato; campo `guest_bind` in creazione/dettaglio istanza.
+- Test: `tests/test_workloads.py` (preset, guest_bind, revoca, policy) e
+  `tests/net_isolated.sh` (28 verifiche su VM cloud-init + 2 LXC temporanei:
+  connessioni TCP reali, NOAUTH/WRONGPASS, isolamento chiavi, comandi
+  negati, revoca, rotazione, restart Redis, link_down, regole firewall).
+  Enforcement firewall sul nodo BLOCCATO: `pve-firewall` fallisce
+  `iptables-restore` per modulo `xt_connmark` non caricato (problema del
+  nodo, non dell'integrazione).
+
 ## [1.2.0] - 2026-12-05
 
 Persistenza, backup e disaster recovery:

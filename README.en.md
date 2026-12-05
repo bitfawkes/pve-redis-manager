@@ -207,6 +207,41 @@ instances: profiles, persistence after restart, kill -9 with AOF/RDB
 recovery, backup/checksum/restore, retention, timer, low disk space, write
 errors, drift, p50/p95/p99 latency).
 
+## Private network and VM/LXC workloads (1.3.0)
+
+Redis instances remain a **native host service** and are reachable from
+authorized guests ONLY over private networks:
+
+- **`guest_bind`**: optional second bind (e.g. the node IP on vmbr1):
+  `bind 127.0.0.1 <private-ip>` in `redis.conf`. `0.0.0.0`, public IPs and
+  IPs not assigned to local interfaces are rejected: Redis is never exposed
+  to the Internet. Available at creation (`prm instance create
+  --guest-bind <ip>`, dedicated GUI field) and via `PUT /instances/{name}`.
+- **VM/LXC workloads** ("Workload PVE" card): each authorized VM/CT gets a
+  unique Redis identity (user `w<vmid>`, independent password, key
+  patterns, Pub/Sub channels), managed per instance.
+- **Least-privilege permissions**: presets `rw`, `ro`, `pubsub` or custom
+  commands; `+@all` is no longer the default and `@admin`/`@dangerous` /
+  dangerous commands (`flushall`, `keys`, `save`, …) are explicitly denied.
+  Legacy bindings keep their commands until reconfigured.
+- **Immediate revocation** (`POST /workloads/{vmid}/revoke`, GUI button):
+  the ACL user is hot-disabled without deleting the binding; `restore`
+  re-enables it; `rotate` regenerates the password.
+- **PVE-consistent firewall**: `GET/POST
+  /workloads/network-policy(/apply)` plans and applies `in`+`out` rules on
+  the guest firewall (TCP towards the `guest_bind` endpoint), only on
+  resources with the firewall enabled (other VMs/CTs are never switched on).
+- **Real verification**: `POST /workloads/{vmid}/check` runs a TCP test
+  FROM the workload (pct exec / qm guest exec), not just a config check;
+  `GET /workloads/{vmid}` shows active connections, rejections and the
+  endpoint; `GET /instances/{name}/connections` and
+  `GET /instances/{name}/acl/log` expose per-ACL-user connections,
+  rejected connections and error replies.
+
+Reference tests: `tests/net_isolated.sh` (real temporary VM + 2 LXC:
+authorized connection, ACL denials, key isolation, revocation, rotation,
+restart, link_down, firewall).
+
 ## Backup and rollback
 
 - Before every patch, the installer saves the originals to `$PRM_HOME/var/pve-ui/*.orig`.
