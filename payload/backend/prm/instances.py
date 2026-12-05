@@ -87,6 +87,65 @@ def _err(msg):
     raise RuntimeError(msg)
 
 
+def is_private_ip(ip):
+    """True per indirizzi IPv4 privati (RFC1918). Mai IP pubblici/0.0.0.0."""
+    try:
+        parts = [int(p) for p in str(ip).split(".")]
+        if len(parts) != 4:
+            return False
+        a, b = parts[0], parts[1]
+        return (a == 10 or (a == 172 and 16 <= b <= 31) or
+                (a == 192 and b == 168))
+    except (ValueError, AttributeError):
+        return False
+
+
+def local_interface_ip(ip):
+    """Verifica che l'IP sia assegnato a un'interfaccia locale (non loopback).
+
+    Senza il comando 'ip' (ambienti di test) la verifica è solo di formato."""
+    if shutil.which("ip") is None:
+        return True
+    try:
+        r = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                           capture_output=True, text=True, timeout=5)
+    except Exception:
+        return True
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if parts[1] == "lo":
+            continue
+        cidr = parts[3]
+        if cidr.split("/")[0] == str(ip):
+            return True
+    return False
+
+
+def validate_guest_bind(ip):
+    """guest_bind: IP privato, assegnato a un'interfaccia locale.
+
+    Vengono rifiutati 0.0.0.0, IP pubblici e IP non presenti sul nodo
+    (Redis non esposto su Internet, mai)."""
+    if ip in (None, ""):
+        return None
+    ip = str(ip).strip()
+    if ip in ("0.0.0.0", "::", "*"):
+        _err("guest_bind: 0.0.0.0 non ammesso (esporrebbe Redis su tutte le interfacce)")
+    if not is_private_ip(ip):
+        _err(f"guest_bind: '{ip}' non è un indirizzo privato (RFC1918); "
+             f"l'esposizione pubblica è vietata")
+    if not local_interface_ip(ip):
+        _err(f"guest_bind: '{ip}' non è assegnato a un'interfaccia locale del nodo")
+    return ip
+
+
+def guest_endpoint(inst):
+    """Endpoint TCP per i workload guest: guest_bind oppure bind."""
+    return (inst.get("guest_bind") or inst.get("bind"), int(inst["port"]))
+
+
 def _acl_hash(password):
     """Hash SHA-256 esadecimale per il file users.acl (Redis 8: prefisso '#')."""
     return hashlib.sha256(password.encode()).hexdigest()
@@ -299,6 +358,22 @@ def _create_locked(st, spec, start=True, enable=True, apply_profile=None):
     conf_path = os.path.join(conf_dir, "redis.conf")
     acl_path = os.path.join(conf_dir, "users.acl")
 
+    # validazione bind/guest_bind PRIMA di creare utenti/directory/unit:
+    # una specifica non valida non deve lasciare residui sul sistema
+    bind = str(spec.get("bind", paths.DEFAULT_REDIS_BIND))
+    if "\n" in bind or "\r" in bind:
+        _err("bind non valido")
+    try:
+        socket.inet_pton(socket.AF_INET, bind)
+    except OSError:
+        try:
+            socket.inet_pton(socket.AF_INET6, bind)
+        except OSError:
+            _err("bind deve essere un indirizzo IP")
+    # accesso guest su rete privata: IP privato locale, mai 0.0.0.0/pubblico
+    guest_bind = validate_guest_bind(spec.get("guest_bind"))
+    bind_line = bind if not guest_bind else f"{bind} {guest_bind}"
+
     # password amministrativa generata per QUESTA istanza (identità indipendente)
     admin_pw = secrets.token_hex(16)
 
@@ -315,18 +390,8 @@ def _create_locked(st, spec, start=True, enable=True, apply_profile=None):
         except LookupError:
             pass  # utente assente solo in ambiente di test isolato
 
-    bind = str(spec.get("bind", paths.DEFAULT_REDIS_BIND))
-    if "\n" in bind or "\r" in bind:
-        _err("bind non valido")
-    try:
-        socket.inet_pton(socket.AF_INET, bind)
-    except OSError:
-        try:
-            socket.inet_pton(socket.AF_INET6, bind)
-        except OSError:
-            _err("bind deve essere un indirizzo IP")
     conf_text = BASE_CONF_TEMPLATE.format(
-        name=name, bind=bind, port=port, conf_dir=conf_dir,
+        name=name, bind=bind_line, port=port, conf_dir=conf_dir,
         run_dir=run_dir, log_dir=log_dir, data_dir=data_dir)
     # autenticazione obbligatoria: requirepass coerente con il default ACL
     conf_text += f"requirepass {admin_pw}\n"
@@ -376,6 +441,7 @@ def _create_locked(st, spec, start=True, enable=True, apply_profile=None):
         "version": version,
         "port": port,
         "bind": bind,
+        "guest_bind": guest_bind,
         "data_dir": data_dir,
         "log_dir": log_dir,
         "run_dir": run_dir,
@@ -442,6 +508,12 @@ def update_instance(name, patch):
         for k, v in patch.items():
             if k in protected or v is None:
                 continue
+            if k == "guest_bind":
+                # vuoto/None rimuove l'accesso guest; valida IP privato locale
+                new_gb = validate_guest_bind(v)
+                if new_gb != inst.get("guest_bind"):
+                    inst["guest_bind"] = new_gb
+                    bind_changed = True
             if k == "resources":
                 if not isinstance(v, dict):
                     _err("risorse non valide")
@@ -506,11 +578,14 @@ def update_instance(name, patch):
             else:
                 inst[k] = v
         st.save()
-        # B02: la modifica di bind/port deve raggiungere redis.conf, quella di
-        # binary l'unit systemd — coerenza tra store, file e servizio.
+        # B02: la modifica di bind/port/guest_bind deve raggiungere redis.conf,
+        # quella di binary l'unit systemd — coerenza tra store, file e servizio.
         if bind_changed:
             conf = RedisConf.load(inst["conf_path"])
-            conf.set("bind", inst["bind"])
+            bind_line = inst["bind"] or "127.0.0.1"
+            if inst.get("guest_bind"):
+                bind_line = f"{bind_line} {inst['guest_bind']}"
+            conf.set("bind", bind_line)
             if "port" in patch:
                 conf.set("port", str(inst["port"]))
             conf.save(inst["conf_path"])
@@ -841,6 +916,8 @@ def live_info(name):
         "unit_memory_max": unit_mem,
         "memory_consistency": mem_check,
         "total_connections_received": info.get("total_connections_received"),
+        "rejected_connections": info.get("rejected_connections"),
+        "total_error_replies": info.get("total_error_replies"),
         "total_commands_processed": info.get("total_commands_processed"),
         "keyspace_hits": info.get("keyspace_hits"),
         "keyspace_misses": info.get("keyspace_misses"),
@@ -875,6 +952,37 @@ def live_config(name):
     out = {}
     for i in range(0, len(lines) - 1, 2):
         out[lines[i]] = lines[i + 1]
+    return out
+
+
+def connections(name):
+    """Connessioni correnti dell'istanza per utente ACL + contatori globali.
+
+    Solo lettura: CLIENT LIST (campo user), INFO stats per rifiuti ed errori.
+    """
+    inst = get_instance(name)
+    pw = _instance_password(inst)
+    env = dict(os.environ)
+    if pw:
+        env["REDISCLI_AUTH"] = pw  # S04
+    out = {"instance": name, "by_user": {}, "total": 0,
+           "rejected_connections": None, "total_error_replies": None}
+    r = subprocess.run(["redis-cli", "-p", str(inst["port"]),
+                        "CLIENT", "LIST", "TYPE", "normal"],
+                       env=env, capture_output=True, text=True, timeout=10)
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            if not line.strip():
+                continue
+            user = "default"
+            m = re.search(r"\buser=(\S+)", line)
+            if m:
+                user = m.group(1)
+            out["by_user"][user] = out["by_user"].get(user, 0) + 1
+            out["total"] += 1
+    info = live_info(name) or {}
+    out["rejected_connections"] = info.get("rejected_connections")
+    out["total_error_replies"] = info.get("total_error_replies")
     return out
 
 

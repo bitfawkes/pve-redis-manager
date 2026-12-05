@@ -41,6 +41,12 @@ def init_db():
             ts REAL NOT NULL,
             cpu REAL, mem INTEGER, clients INTEGER, ops REAL,
             cmds INTEGER, hits INTEGER, misses INTEGER, keys INTEGER)""")
+        # migrazione 1.3.0: connessioni rifiutate ed errori di risposta
+        for col, typ in (("rejected", "INTEGER"), ("errors", "INTEGER")):
+            try:
+                c.execute(f"ALTER TABLE samples ADD COLUMN {col} {typ}")
+            except Exception:
+                pass
         c.execute("CREATE INDEX IF NOT EXISTS idx_samples ON samples(instance, ts)")
         c.execute("""CREATE TABLE IF NOT EXISTS alerts (
             instance TEXT NOT NULL,
@@ -94,6 +100,8 @@ def _redis_info(name):
             "hits": int(num("keyspace_hits")),
             "misses": int(num("keyspace_misses")),
             "keys": keys,
+            "rejected": int(num("rejected_connections")),
+            "errors": int(num("total_error_replies")),
             "role": info.get("role"),
         }
     except Exception:
@@ -155,11 +163,12 @@ def collect():
                      cpu if cpu is not None else info.get("cpu"),
                      info.get("mem", mem_sys),
                      info.get("clients"), info.get("ops"), info.get("cmds"),
-                     info.get("hits"), info.get("misses"), info.get("keys")))
+                     info.get("hits"), info.get("misses"), info.get("keys"),
+                     info.get("rejected"), info.get("errors")))
     if rows:
         with _conn() as c:
             c.executemany(
-                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             c.execute("DELETE FROM samples WHERE ts < ?",
                       (now - RETENTION,))
             c.commit()
@@ -304,7 +313,8 @@ def query(name, timeframe="hour"):
                       MIN(ts) as t, AVG(cpu) AS cpu, AVG(mem) AS mem,
                       AVG(clients) AS clients, AVG(ops) AS ops,
                       MAX(cmds) AS cmds, SUM(hits) AS hits,
-                      SUM(misses) AS misses, MAX(keys) AS keys
+                      SUM(misses) AS misses, MAX(keys) AS keys,
+                      MAX(rejected) AS rejected, MAX(errors) AS errors
                FROM samples WHERE instance = ? AND ts >= ?
                GROUP BY b ORDER BY t""",
             (0, bucket, name, cutoff)).fetchall()
@@ -312,6 +322,7 @@ def query(name, timeframe="hour"):
         "time": r[1], "cpu": round(r[2] or 0, 2) if r[2] is not None else None,
         "mem": r[3], "clients": r[4], "ops": round(r[5] or 0, 1) if r[5] is not None else None,
         "cmds": r[6], "hits": r[7], "misses": r[8], "keys": r[9],
+        "rejected": r[10], "errors": r[11],
     } for r in rows]
     latest = points[-1] if points else None
     return {"instance": name, "timeframe": timeframe,
