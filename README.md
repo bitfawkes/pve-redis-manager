@@ -247,6 +247,51 @@ Test di riferimento: `tests/net_isolated.sh` (VM + 2 LXC temporanei reali:
 connessione autorizzata, negazioni ACL, isolamento chiavi, revoca,
 rotazione, restart, link_down, firewall).
 
+## Stato di enforcement del firewall (1.4.0)
+
+Configurare una regola non significa che sia attiva. L'integrazione distingue
+in modo dimostrabile tre stati e non dichiara mai sicura una connessione se
+l'enforcement non è verificato (**fail-closed**):
+
+| Stato | Significato |
+|---|---|
+| `configured` | Regole dichiarate in PVE (`pvesh`/file `.fw`), nessuna prova di applicazione |
+| `enforced` | Regole presenti nel ruleset effettivo (`iptables -S` / `nft list ruleset`) e nessun errore di applicazione nel journal |
+| `blocked` | Servizio fermo o in errore, errori `iptables-restore`/`nft`, moduli kernel mancanti, ruleset non leggibile, regole per-guest assenti |
+
+`secure` vale `True` **solo** se `enforced` è `True`. Ogni condizione incerta
+produce `blocked` con `secure=False` e una `reason` esplicita.
+
+Verifiche eseguite (tutte di sola lettura):
+
+- stato systemd di `pve-firewall` e `proxmox-firewall`;
+- errori di applicazione nel journal degli ultimi 15 minuti;
+- presenza di `/lib/modules/$(uname -r)` e dei moduli `connmark`,
+  `conntrack`, `mark`, `physdev`, `set` (caricati o caricabili);
+- contenuto reale del ruleset e presenza delle catene/rules per ogni VMID;
+- backend in uso (iptables legacy, nftables o cambio forzato dal flag
+  `/run/proxmox-nftables-firewall-force-disable`).
+
+Uso:
+
+```bash
+prm firewall status
+prm firewall status --vmids 101,102
+curl -s --unix-socket /run/pve-redis/manager.sock \
+  'http://localhost/api/v1/firewall/status?vmids=101' | jq
+```
+
+Lo stato è incluso anche in `/instances/{name}/persistence`,
+`/workloads/network-policy` e in ogni risposta di
+`/workloads/{vmid}` e `/workloads/{vmid}/check`. Nella GUI compare come
+badge nella card "Workload PVE" (colonna **Sicurezza**: ✔ protetta /
+⛔ NON protetta) e nel dettaglio dell'istanza.
+
+> **Nota**: se il nodo esegue un kernel diverso da quello installato (es.
+> dopo un aggiornamento senza riavvio) la directory `/lib/modules/<kernel-in-esecuzione>`
+> può non esistere; in quel caso lo stato è `blocked` con motivazione
+> esplicita e nessuna connessione viene dichiarata sicura.
+
 ## Backup e rollback
 
 - Prima di ogni patch, l'installer salva gli originali in `$PRM_HOME/var/pve-ui/*.orig`.

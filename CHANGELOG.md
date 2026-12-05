@@ -2,6 +2,50 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.4.0] - 2026-12-06
+
+Stato di **enforcement** del firewall, con politica fail-closed:
+
+- **Nuovo modulo `prm/fwstatus.py`**: distingue in modo dimostrabile tre stati
+  - `CONFIGURED`: regole dichiarate in PVE ma nessuna prova di applicazione;
+  - `ENFORCED`: regole verificate nel ruleset effettivo (`iptables -S` /
+    `nft list ruleset`) e nessun errore di applicazione nel journal;
+  - `BLOCKED`: servizio fermo o in errore, errori `iptables-restore`/`nft`,
+    moduli kernel del kernel **in esecuzione** mancanti (`connmark`,
+    `conntrack`, `mark`, `physdev`, `set`) o directory `/lib/modules/$(uname -r)`
+    assente, ruleset non leggibile, regole per-guest non presenti.
+- **Fail-closed**: `secure` vale `True` **solo** se `enforced` è `True`; ogni
+  condizione incerta produce `BLOCKED` e `secure=False`. Nessuna connessione
+  viene mai dichiarata sicura se l'enforcement non è verificato.
+- **Rilevamento backend**: riconosce iptables legacy, nftables
+  (`proxmox-firewall`) e il cambio di backend forzato dal flag
+  `/run/proxmox-nftables-firewall-force-disable`.
+- **API**: nuovo `GET /api/v1/firewall/status?vmids=…`; i campi di sicurezza
+  sono inclusi in `GET /instances/{name}/persistence`, in
+  `GET /workloads/network-policy`, in `workload_status()` e in
+  `check_connectivity()` (tutti i percorsi di ritorno).
+- **`apply_network_policy()`** verifica l'esito reale: `applied` indica
+  l'accettazione PVE, `enforced` richiede la verifica nel ruleset,
+  `secure` richiede entrambi.
+- **CLI**: `prm firewall status [--vmids 101,102]`.
+- **GUI**: badge di stato firewall (CONFIGURED/ENFORCED/BLOCKED), colonna
+  "Sicurezza" (✔ protetta / ⛔ NON protetta) nella vista workload, banner di
+  allerta e campo dedicato nel dettaglio istanza.
+- **Test**: `tests/test_fwstatus.py` (22 casi) copre firewall funzionante,
+  servizio fermo, errore di applicazione iptables e nft, modulo mancante,
+  directory moduli assente, regole configurate ma non applicate, regole
+  applicate, backend nftables, cambio backend, ruleset non leggibile e kernel
+  sconosciuto; verifica inoltre l'invariante fail-closed.
+
+### Nota operativa sul nodo attuale
+
+Sul nodo in uso `firewall_status` risulta `blocked`: il kernel **in esecuzione**
+(`7.0.14-8-pve`) non ha la directory `/lib/modules/7.0.14-8-pve`, quindi i
+moduli netfilter richiesti da `pve-firewall` non sono disponibili. Il kernel
+**installato** è `7.0.14-31-pve`. L'unica azione risolutiva è un riavvio
+controllato del nodo (nessuna modifica è stata fatta al firewall, alla rete o ai
+servizi).
+
 ## [1.3.0] - 2026-12-05
 
 Rete privata, connettività VM/LXC e ACL workload:

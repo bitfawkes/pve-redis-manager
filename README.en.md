@@ -242,6 +242,51 @@ Reference tests: `tests/net_isolated.sh` (real temporary VM + 2 LXC:
 authorized connection, ACL denials, key isolation, revocation, rotation,
 restart, link_down, firewall).
 
+## Firewall enforcement state (1.4.0)
+
+Configuring a rule does not mean it is active. The integration distinguishes
+three states in a verifiable way and never declares a connection safe when
+enforcement is not proven (**fail-closed**):
+
+| State | Meaning |
+|---|---|
+| `configured` | Rules declared in PVE (`pvesh`/`.fw` files), no proof of application |
+| `enforced` | Rules present in the effective ruleset (`iptables -S` / `nft list ruleset`) and no apply errors in the journal |
+| `blocked` | Service stopped or failing, `iptables-restore`/`nft` errors, missing kernel modules, unreadable ruleset, missing per-guest rules |
+
+`secure` is `True` **only** when `enforced` is `True`. Any uncertain condition
+yields `blocked` with `secure=False` and an explicit `reason`.
+
+Checks performed (all read-only):
+
+- systemd state of `pve-firewall` and `proxmox-firewall`;
+- apply errors in the last 15 minutes of journal;
+- presence of `/lib/modules/$(uname -r)` and of `connmark`, `conntrack`,
+  `mark`, `physdev`, `set` modules (loaded or loadable);
+- actual ruleset content and presence of per-VMID chains/rules;
+- active backend (iptables legacy, nftables, or forced switch through
+  `/run/proxmox-nftables-firewall-force-disable`).
+
+Usage:
+
+```bash
+prm firewall status
+prm firewall status --vmids 101,102
+curl -s --unix-socket /run/pve-redis/manager.sock \
+  'http://localhost/api/v1/firewall/status?vmids=101' | jq
+```
+
+The state is also embedded in `/instances/{name}/persistence`,
+`/workloads/network-policy` and in every response of `/workloads/{vmid}` and
+`/workloads/{vmid}/check`. In the GUI it appears as a badge in the
+"PVE Workloads" card (**Security** column: ✔ protected / ⛔ NOT protected) and
+in the instance details.
+
+> **Note**: if the node runs a different kernel than the installed one (e.g.
+> after an upgrade without reboot), the `/lib/modules/<running-kernel>`
+> directory may not exist; in that case the state is `blocked` with an
+> explicit reason and no connection is declared safe.
+
 ## Backup and rollback
 
 - Before every patch, the installer saves the originals to `$PRM_HOME/var/pve-ui/*.orig`.
