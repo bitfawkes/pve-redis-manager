@@ -20,7 +20,7 @@ ko()  { FAIL=$((FAIL + 1)); echo "  [FAIL] $1"; }
 echo "=== 1. sintassi bash ==="
 for f in install.sh uninstall.sh upgrade.sh preflight.sh \
          payload/backend/bin/prm-ui-patch tools/gen-checksums.sh \
-         tests/test-installer-e2e.sh; do
+         tests/test-installer-e2e.sh tests/dr_isolated.sh; do
     if bash -n "$f" 2>/dev/null; then ok "bash -n $f"; else ko "bash -n $f"; fi
 done
 
@@ -48,6 +48,8 @@ echo "=== 3b. test unitari backend (fase 2 + fase 3) ==="
 if python3 tests/test_phase2.py >/dev/null 2>&1; then ok "test fase 2 (auth/ACL/firewall/metriche)"; else ko "test fase 2"; fi
 if python3 tests/test_phase3.py >/dev/null 2>&1; then ok "test fase 3 (default auth/clone/requirepass/store/backup)"; else ko "test fase 3"; fi
 if python3 tests/test_phase4.py >/dev/null 2>&1; then ok "test fase 4 (redact/mask/memory/orfani/AOF/store)"; else ko "test fase 4"; fi
+if python3 tests/test_persistence.py >/dev/null 2>&1; then ok "test persistenza (profili/conformità/LAST_BACKUP/timer)"; else ko "test persistenza"; fi
+if python3 tests/test_backup_timer.py >/dev/null 2>&1; then ok "test timer backup (sync/policy/unit)"; else ko "test timer backup"; fi
 if python3 tests/test_concurrency.py >/dev/null 2>&1; then ok "concorrenza interprocesso (150 aggiornamenti)"; else ko "concorrenza interprocesso"; fi
 if [ -x /root/pve-redis-manager/venv/bin/python ]; then
     /root/pve-redis-manager/venv/bin/python tests/test_api_routes.py >/dev/null 2>&1 \
@@ -122,6 +124,17 @@ if [ "$(id -u)" = 0 ] && [ -d /etc/pve ]; then
     if bash install.sh --dry-run >/dev/null 2>&1; then ok "install.sh --dry-run"; else ko "install.sh --dry-run"; fi
 else
     echo "  [skip] non root o non PVE"
+fi
+
+echo "=== 6. DR isolato (solo con PRM_DR_ISOLATED=1) ==="
+if [ "${PRM_DR_ISOLATED:-0}" = "1" ]; then
+    if bash tests/dr_isolated.sh >/dev/null 2>&1; then
+        ok "DR isolato (profili/persistenza/kill-9/backup/timer/retention/allarmi)"
+    else
+        ko "DR isolato (vedi output di tests/dr_isolated.sh)"
+    fi
+else
+    echo "  [skip] DR isolato non richiesto (PRM_DR_ISOLATED=1 per eseguirlo)"
 fi
 
 echo ""
