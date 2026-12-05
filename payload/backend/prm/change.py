@@ -30,13 +30,14 @@ def _seq():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
 
 
-def stage_config(instance_name, payload, actor="admin", comment=""):
+def stage_config(instance_name, payload, actor="admin", comment="", profile=None):
     """Prepara una modifica: calcola diff, validazione e impatto. Non applica nulla."""
     with lock.locked_store():
-        return _stage_config(instance_name, payload, actor=actor, comment=comment)
+        return _stage_config(instance_name, payload, actor=actor,
+                             comment=comment, profile=profile)
 
 
-def _stage_config(instance_name, payload, actor="admin", comment=""):
+def _stage_config(instance_name, payload, actor="admin", comment="", profile=None):
     inst = instances.get_instance(instance_name)
     st = get_store()
     with open(inst["conf_path"]) as f:
@@ -128,6 +129,7 @@ def _stage_config(instance_name, payload, actor="admin", comment=""):
         "kind": "config",
         "actor": actor,
         "comment": comment,
+        "profile": profile,
         "old_text": old_text,
         "new_text": new_text,
         "diff_structured": sdiff,
@@ -292,6 +294,14 @@ def _apply_change(cid, allow_restart=False, actor="admin"):
         change["restart_done"] = restart_done
         change["backup_dir"] = backup_dir
         change["verification"] = verification
+        # il profilo richiesto diventa quello dichiarato dell'istanza SOLO
+        # dopo l'applicazione riuscita: conformità e stato restano coerenti
+        if change.get("profile"):
+            st = get_store()
+            if change["instance"] in st.data["instances"]:
+                st.data["instances"][change["instance"]]["profile"] = \
+                    change["profile"]
+                st.save()
         get_store().save()
         get_store().log_event("info", f"istanza '{change['instance']}': modifica "
                                       f"{cid} applicata (restart={restart_done})")

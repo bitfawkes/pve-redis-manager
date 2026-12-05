@@ -13,9 +13,9 @@ from .redisconf import RedisConf
 from .diff import structured_diff, unified_diff
 from .storage import get_store
 
-PROFILE_CATEGORIES = ["cache", "general", "high-throughput", "high-durability",
-                      "streams", "backend", "accounting", "mining", "trading",
-                      "custom"]
+PROFILE_CATEGORIES = ["cache", "standard", "general", "high-throughput",
+                      "high-durability", "streams", "backend", "accounting",
+                      "mining", "trading", "custom"]
 
 # ---------------------------------------------------------------------------
 # Profili built-in (modelli iniziali espandibili/modificabili dall'admin)
@@ -32,6 +32,21 @@ BUILTIN_PROFILES = {
             "io-threads": "4", "io-threads-do-reads": "no",
             "stop-writes-on-bgsave-error": "no",
             "latency-monitor-threshold": "0",
+        },
+    },
+    "standard": {
+        "name": "Standard", "category": "standard",
+        "description": "Standard: RDB configurabile e AOF con appendfsync everysec.",
+        "directives": {
+            "maxmemory": "512mb", "maxmemory-policy": "noeviction",
+            "save": "900 1 300 10", "appendonly": "yes",
+            "appendfsync": "everysec",
+            "auto-aof-rewrite-percentage": "100",
+            "auto-aof-rewrite-min-size": "64mb",
+            "aof-use-rdb-preamble": "yes",
+            "stop-writes-on-bgsave-error": "yes",
+            "maxclients": "10000", "tcp-keepalive": "300", "timeout": "0",
+            "slowlog-log-slower-than": "10000", "slowlog-max-len": "128",
         },
     },
     "general": {
@@ -323,6 +338,90 @@ def apply_profile(instance_name, pid, mode="conflict"):
 def _slug(s):
     out = "".join(c if c.isalnum() else "-" for c in s.lower()).strip("-")
     return out or "profilo"
+
+
+# ---------------------------------------------------------------------------
+# Verifica conformità: il profilo richiesto DEVE corrispondere alla
+# configurazione realmente applicata (disco + runtime attivo).
+# ---------------------------------------------------------------------------
+PERSISTENCE_INVARIANTS = (
+    # (direttiva, valore atteso nel profilo, check runtime)
+    ("appendonly", "yes", "aof_enabled == 1"),
+    ("appendonly", "no", "aof_enabled == 0"),
+)
+
+
+def check_profile_conformance(instance_name):
+    """Confronta profilo dichiarato, configurazione su disco e runtime.
+
+    Ritorna {profile, status, checks, mismatches}:
+    - status: 'none' (nessun profilo), 'conforme', 'drift'
+    - checks: elenco direttive del profilo con expected/disk/active
+    """
+    from . import instances
+    from .redisconf import normalize_redis_value, RedisConf
+    inst = instances.get_instance(instance_name)
+    pid = inst.get("profile")
+    if not pid:
+        return {"instance": instance_name, "profile": None,
+                "status": "none", "checks": [], "mismatches": []}
+    prof = get_profile(pid)
+    active = None
+    running = instances.status(instance_name).get("active") == "active"
+    if running:
+        try:
+            active = instances.live_config(instance_name)
+        except Exception:
+            active = None
+    with open(inst["conf_path"]) as f:
+        disk_text = f.read()
+    disk = RedisConf(text=disk_text)
+    checks, mismatches = [], []
+    for name, value in sorted(prof["directives"].items()):
+        expected = normalize_redis_value(name, str(value))
+        disk_v = disk.get(name)
+        disk_n = (normalize_redis_value(name, disk_v)
+                  if disk_v is not None else None)
+        act_n = (normalize_redis_value(name, active.get(name))
+                 if active and active.get(name) is not None else None)
+        item = {"name": name, "expected": expected,
+                "disk": disk_n, "active": act_n}
+        ok = disk_n == expected
+        if running and act_n is not None:
+            ok = ok and act_n == expected
+        item["ok"] = ok
+        checks.append(item)
+        if not ok:
+            mismatches.append({
+                "name": name, "expected": expected,
+                "disk": disk_n, "active": act_n,
+                "message": (f"profilo '{pid}' richiede {name}={value}: "
+                             f"disco={disk_n}" +
+                             (f", attivo={act_n}" if act_n is not None else "")),
+            })
+    # invarianti di persistenza sul runtime (AOF reale)
+    if running and active is not None:
+        try:
+            info = instances.live_info(instance_name) or {}
+        except Exception:
+            info = {}
+        for dname, dval, check in PERSISTENCE_INVARIANTS:
+            pv = prof["directives"].get(dname)
+            if pv is not None and str(pv).lower() == dval:
+                aof = int((info.get("aof_enabled") or "0"))
+                want = int(check.split("== ")[1])
+                if aof != want:
+                    mismatches.append({
+                        "name": "aof_enabled", "expected": want,
+                        "active": aof,
+                        "message": (f"profilo '{pid}' richiede "
+                                     f"{dname}={dval} ma aof_enabled={aof}"),
+                    })
+    status = "conforme" if not mismatches else "drift"
+    return {"instance": instance_name, "profile": pid,
+            "profile_name": prof.get("name", pid),
+            "status": status, "checks": checks,
+            "mismatches": mismatches}
 
 
 def _now():

@@ -42,6 +42,16 @@ def init_db():
             cpu REAL, mem INTEGER, clients INTEGER, ops REAL,
             cmds INTEGER, hits INTEGER, misses INTEGER, keys INTEGER)""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_samples ON samples(instance, ts)")
+        c.execute("""CREATE TABLE IF NOT EXISTS alerts (
+            instance TEXT NOT NULL,
+            code TEXT NOT NULL,
+            level TEXT NOT NULL,
+            message TEXT,
+            detail TEXT,
+            first_ts REAL NOT NULL,
+            last_ts REAL NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (instance, code))""")
         c.commit()
 
 
@@ -160,13 +170,104 @@ def cleanup_instance(name):
     init_db()
     with _conn() as c:
         c.execute("DELETE FROM samples WHERE instance = ?", (name,))
+        c.execute("DELETE FROM alerts WHERE instance = ?", (name,))
         c.commit()
 
 
+# ---------------------------------------------------------------------------
+# Allarmi di persistenza (health.check) registrati con transizioni
+# ---------------------------------------------------------------------------
+def record_alerts(instance, alerts):
+    """Aggiorna lo stato degli allarmi e segnala le transizioni nel log."""
+    now = time.time()
+    codes = {a["code"] for a in alerts if a.get("level") != "info"}
+    new_codes, resolved = [], []
+    with _conn() as c:
+        for a in alerts:
+            if a.get("level") == "info":
+                continue
+            row = c.execute(
+                "SELECT active FROM alerts WHERE instance=? AND code=?",
+                (instance, a["code"])).fetchone()
+            if row is None:
+                new_codes.append(a)
+                c.execute(
+                    "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,1)",
+                    (instance, a["code"], a["level"], a.get("message"),
+                     a.get("detail"), now, now))
+            else:
+                c.execute(
+                    "UPDATE alerts SET level=?, message=?, detail=?, "
+                    "last_ts=?, active=1 WHERE instance=? AND code=?",
+                    (a["level"], a.get("message"), a.get("detail"), now,
+                     instance, a["code"]))
+        # allarmi non più presenti: risolti
+        active_rows = c.execute(
+            "SELECT code, message FROM alerts WHERE instance=? AND active=1",
+            (instance,)).fetchall()
+        for code, message in active_rows:
+            if code not in codes:
+                resolved.append({"code": code, "message": message})
+                c.execute(
+                    "UPDATE alerts SET active=0, last_ts=? "
+                    "WHERE instance=? AND code=?", (now, instance, code))
+        c.commit()
+    _log_transitions(instance, new_codes, resolved)
+
+
+def _log_transitions(instance, new_codes, resolved):
+    try:
+        from .storage import get_store
+        st = get_store()
+        for a in new_codes:
+            st.log_event("error" if a["level"] == "critical" else "warning",
+                         f"istanza '{instance}': allarme persistenza "
+                         f"{a['code']} attivo — {a.get('message')}")
+        for r in resolved:
+            st.log_event("info",
+                         f"istanza '{instance}': allarme persistenza "
+                         f"{r['code']} risolto")
+    except Exception:
+        pass
+
+
+def list_alerts():
+    """Allarmi attualmente attivi (per API/GUI)."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT instance, code, level, message, detail, first_ts, last_ts "
+            "FROM alerts WHERE active=1 ORDER BY instance, code").fetchall()
+    return [{"instance": r[0], "code": r[1], "level": r[2],
+             "message": r[3], "detail": r[4], "first_ts": r[5],
+             "last_ts": r[6]} for r in rows]
+
+
+_health_counter = 0
+HEALTH_EVERY = 10  # cicli collect (30s) -> valutazione ogni 5 minuti
+
+
+def health_cycle():
+    """Valuta la salute della persistenza e registra gli allarmi."""
+    from . import health as healthmod
+    for name in list(instmod.list_instances().keys()):
+        try:
+            if instmod.status(name).get("active") != "active":
+                continue
+            h = healthmod.check(name)
+            record_alerts(name, h.get("alerts", []))
+        except Exception:
+            continue
+
+
 def _loop():
+    global _health_counter
     while True:
         try:
             collect()
+            _health_counter += 1
+            if _health_counter % HEALTH_EVERY == 0:
+                health_cycle()
         except Exception:
             pass
         time.sleep(INTERVAL)

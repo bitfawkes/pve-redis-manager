@@ -21,14 +21,18 @@ HISTORY_DIR = os.path.join(VAR, "history")
 TMP_DIR = os.path.join(VAR, "tmp")
 LOG_DIR = os.path.join(VAR, "log")
 
-# Percorsi di sistema per le istanze Redis gestite
-SYS_CONF_DIR = "/etc/pve-redis"          # redis.conf e users.acl per istanza
-SYS_DATA_DIR = "/var/lib/pve-redis"      # directory dati (rdb/aof) per istanza
-SYS_LOG_DIR = "/var/log/pve-redis"       # log per istanza
-SYS_RUN_DIR = "/run/pve-redis"           # socket e pidfile
-SYS_UNIT_DIR = "/etc/systemd/system"     # unit pveredis-<name>.service
-UNIT_PREFIX = "pveredis-"
-INSTANCE_USER_PREFIX = "rds-"
+# Percorsi di sistema per le istanze Redis gestite.
+# Override via ambiente per ambienti di TEST ISOLATI (PRM_SYS_*): permettono
+# di creare istanze temporanee senza toccare i percorsi di produzione.
+SYS_CONF_DIR = os.environ.get("PRM_SYS_CONF_DIR", "/etc/pve-redis")
+SYS_DATA_DIR = os.environ.get("PRM_SYS_DATA_DIR", "/var/lib/pve-redis")
+SYS_LOG_DIR = os.environ.get("PRM_SYS_LOG_DIR", "/var/log/pve-redis")
+SYS_RUN_DIR = os.environ.get("PRM_SYS_RUN_DIR", "/run/pve-redis")
+SYS_UNIT_DIR = os.environ.get("PRM_SYS_UNIT_DIR", "/etc/systemd/system")
+UNIT_PREFIX = os.environ.get("PRM_UNIT_PREFIX", "pveredis-")
+INSTANCE_USER_PREFIX = os.environ.get("PRM_INSTANCE_USER_PREFIX", "rds-")
+# PRM_TMPFILES_SKIP=1: non scrivere /etc/tmpfiles.d/pve-redis.conf (test isolati)
+TMPFILES_SKIP = os.environ.get("PRM_TMPFILES_SKIP", "") == "1"
 MANAGER_USER = "redismgr"
 
 # Porte e bind di default del manager
@@ -49,6 +53,13 @@ def proxy_secret():
 # Default per le istanze Redis
 DEFAULT_REDIS_PORT_BASE = 6379
 DEFAULT_REDIS_BIND = "127.0.0.1"
+
+# Backup: root directory e puntatore all'ultimo backup valido
+BACKUP_DIR = os.path.join(VAR, "backups")
+LAST_BACKUP_FILE = os.path.join(VAR, "LAST_BACKUP")
+
+# Timer di backup automatici (systemd), un timer per istanza
+BACKUP_TIMER_PREFIX = UNIT_PREFIX + "backup-"
 
 
 def ensure_dirs():
