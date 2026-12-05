@@ -4,7 +4,38 @@ Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
 ## [1.4.0] - 2026-12-06
 
-Stato di **enforcement** del firewall, con politica fail-closed:
+Release di installazione e aggiornamento sicuro, oltre alle funzionalità di
+firewall fail-closed:
+
+- **Backup pre-upgrade conservato**: prima di ogni upgrade/repair viene creato
+  `$PRM_HOME/var/upgrade-backups/<timestamp>` (0700) con backend, CLI, GUI,
+  proxy, patch, unit systemd, originali PVE e `VERSION.old`/`VERSION.new`.
+  Retention configurabile (`PRM_KEEP_UPGRADE_BACKUPS`, default 5). Il backup
+  **non contiene mai dati Redis**.
+- **Rollback esplicito**: `install.sh --rollback` / `upgrade.sh --rollback`
+  ripristinano esattamente lo stato precedente (codice, GUI, proxy, unit, file
+  PVE) senza toccare `/etc/pve-redis`, `/var/lib/pve-redis` e le unit
+  `pveredis-*`.
+- **Rollback automatico nell'upgrade**: se `install.sh` o la verifica finale
+  falliscono, `upgrade.sh` ripristina il backup e termina con errore.
+- **Correzione `--verify`**: la modalità di sola verifica non attiva più il
+  rollback automatico e non modifica alcun file.
+- **Percorsi sovrascrivibili per i test**: `PRM_PVE_MANAGER_DIR`,
+  `PRM_PVE_PERL_DIR`, `PRM_SYSTEMD_DIR`, `PRM_SYS_CONF_DIR`, `PRM_SYSCTL_DIR`
+  (default identici ai percorsi reali). Servono a eseguire la matrice di
+  release in sandbox senza toccare il nodo.
+- **Nuovo `tests/test_release_1.4.0.sh`**: 88 verifiche su installazione
+  pulita, upgrade da 1.1.0/1.2.0/1.3.0 (conservazione di dati, ACL, store,
+  segreti, configurazioni personalizzate e unit istanza), rollback esplicito e
+  automatico, Redis già installato, configurazioni personalizzate,
+  disinstallazione, reinstallazione, integrità dei backup, checksum e manifest,
+  rispetto del modello fail-closed. Integrato in `tests/run-tests.sh`.
+- **Manifest**: `integration_version` 1.4.0, allenati payload/VERSION,
+  `files.json` (23 moduli, backup pre-upgrade) e `checksums.sha256`.
+
+### Stato di enforcement del firewall
+
+Stato di **enforcement** con politica fail-closed:
 
 - **Nuovo modulo `prm/fwstatus.py`**: distingue in modo dimostrabile tre stati
   - `CONFIGURED`: regole dichiarate in PVE ma nessuna prova di applicazione;

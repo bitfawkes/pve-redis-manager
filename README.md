@@ -85,11 +85,14 @@ cd Proxmox-Redis-Integration
 | `./install.sh --dry-run` | solo verifiche e piano dei passi, nessuna modifica |
 | `./install.sh --verify` | verifica di un'installazione esistente (read-only) |
 | `./install.sh --patch-only` | riapplica solo UI e proxy (usato dalle path unit) |
+| `./install.sh --rollback` | ripristina l'ultimo upgrade dal backup pre-upgrade |
 | `./preflight.sh` | verifiche preliminari senza modificare nulla |
-| `./upgrade.sh` | aggiornamento a una nuova versione |
-| `./upgrade.sh --check` | mostra versione installata e disponibile |
+| `./upgrade.sh` | aggiornamento a una nuova versione (con rollback automatico) |
+| `./upgrade.sh --check` | mostra versione installata, disponibile e backup presenti |
+| `./upgrade.sh --rollback` | ripristina l'ultimo upgrade eseguito |
 | `./uninstall.sh` | rimozione completa (conserva i dati) |
-| `./tests/run-tests.sh` | test automatici (sintassi, checksum, patch, preflight) |
+| `./tests/run-tests.sh` | test automatici (sintassi, checksum, patch, preflight, release) |
+| `./tests/test_release_1.4.0.sh` | test isolati della release: install pulita, upgrade da 1.1.0/1.2.0/1.3.0, rollback, disinstallazione, reinstallazione (88 verifiche, sandbox in `/var/lib`) |
 | `./tests/test-installer-e2e.sh` | test E2E dell'installer in **ambiente isolato** (18 verifiche; richiede un container/VM di test con `--prepare-sim`) |
 
 ### Casi A/B/C
@@ -113,6 +116,26 @@ L'installer riconosce automaticamente lo stato del nodo:
   `/var/log/pve-redis-install.log`).
 - La verifica finale include un **test di persistenza**: il manager viene
   riavviato e deve tornare attivo con l'API rispondente.
+
+### Aggiornamento e rollback
+
+Prima di ogni aggiornamento (casi B) viene creato automaticamente un backup
+completo e ispezionabile in `$PRM_HOME/var/upgrade-backups/<timestamp>`:
+codice del backend, CLI, GUI, proxy, patch, unit systemd, originali PVE e
+versione precedente. Il backup **non contiene mai dati Redis** e gli ultimi 5
+vengono conservati (`PRM_KEEP_UPGRADE_BACKUPS`).
+
+```bash
+./upgrade.sh --check      # versioni e backup disponibili
+./upgrade.sh              # upgrade (rollback automatico se fallisce)
+./upgrade.sh --rollback   # ripristino manuale dell'ultimo upgrade
+```
+
+Il rollback ripristina esattamente lo stato precedente (codice, GUI, proxy,
+unit e file PVE) e non tocca `/etc/pve-redis`, `/var/lib/pve-redis` né le unit
+`pveredis-*`.
+
+`install.sh --verify` è **read-only**: non modifica file e non attiva rollback.
 
 ## Disinstallazione
 

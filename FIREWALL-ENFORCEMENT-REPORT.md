@@ -43,15 +43,16 @@ servizi.
 
 | Verifica | Comando / sorgente | Se negativa |
 |---|---|---|
-| servizio attivo | `systemctl is-active pve-firewall\|proxmox-firewall` | `BLOCKED` |
+| servizio attivo | `systemctl is-active pve-firewall\|proxmox-firewall` | nessuno attivo o esito non determinabile → `BLOCKED` |
 | errori applicazione | `journalctl -u <unit> --since "15 min ago"` filtrato su marker (`iptables-restore: line`, `nft: failed`, `failed to apply`, `could not load match`, `can't initialize`, `No chain/target/match`, `ERROR:`) | `BLOCKED` |
 | kernel in esecuzione | `uname -r` | se vuoto → `BLOCKED` |
 | directory moduli | `/lib/modules/<kernel-in-esecuzione>` | assente → `BLOCKED` |
-| moduli netfilter | `lsmod` + `modinfo` per `connmark`, `conntrack`, `mark`, `physdev`, `set` | mancante → `BLOCKED` |
-| ruleset iptables | `iptables -S` | non leggibile → `BLOCKED` |
-| ruleset nftables | `nft list ruleset` | non leggibile → `BLOCKED` |
-| regole per guest | presenza catena `PVEFW-<vmid>-IN/OUT` (iptables) o `guest-<vmid>` (nft) | assente → `BLOCKED` |
-| backend | flag `/run/proxmox-nftables-firewall-force-disable`, presenza di `/usr/libexec/proxmox/proxmox-firewall`, stato dei due servizi | determina quale ruleset è autorevole |
+| moduli netfilter | `lsmod` + `modinfo` per `connmark`, `conntrack`, `mark`, `physdev`, `set` | mancante → `BLOCKED`; non determinabile → `BLOCKED` |
+| ruleset iptables | `iptables -S` | rc≠0 o output vuoto → `BLOCKED` |
+| ruleset nftables | `nft list ruleset` | rc≠0 o output vuoto → `BLOCKED` |
+| **regole PVE applicate** | presenza catene base `PVEFW-FORWARD`/`PVEFW-INPUT`/`PVEFW-OUTPUT` nel ruleset iptables, oppure tabella Proxmox nel ruleset nft | assenti → `BLOCKED` (un servizio attivo senza ruleset NON è enforcement) |
+| regole per guest | presenza catena `PVEFW-<vmid>-IN/OUT` con marking CONNMARK (iptables) o riferimento al vmid (nft) | assente → `BLOCKED` |
+| backend | flag `/run/proxmox-nftables-firewall-force-disable`, presenza di `/usr/libexec/proxmox/proxmox-firewall`, stato dei due servizi | **ambiguo/incoerente → `BLOCKED`** (mai un default per comodità) |
 
 **Invariante fail-closed**
 
@@ -133,16 +134,18 @@ firewall_status : blocked
 configured      : true
 enforced        : false
 secure          : false
-checked_at      : 2026-12-05T03:48:14
+checked_at      : 2026-12-05T03:54:52
 kernel          : 7.0.14-8-pve      (in esecuzione)
 modules_dir     : /lib/modules/7.0.14-8-pve  → ASSENTE
 missing_modules : connmark
-backend         : iptables (legacy)
-reason          : moduli kernel mancanti per il kernel in esecuzione
-                  (7.0.14-8-pve): connmark — directory
-                  /lib/modules/7.0.14-8-pve assente;
-                  vmid 101: catena PVEFW-101-* assente nel ruleset
-                  iptables (regole configurate ma non applicate)
+backend         : unknown  (pve-firewall=active, proxmox-firewall=active,
+                  flag force-disable presente → backend ambiguo)
+ruleset_applied : false
+reason          : backend firewall non determinabile: pve-firewall e
+                  proxmox-firewall entrambi attivi; moduli kernel
+                  mancanti per il kernel in esecuzione (7.0.14-8-pve):
+                  connmark — directory assente; vmid 101: backend non
+                  determinabile
 ```
 
 **Causa**: il nodo esegue kernel `7.0.14-8-pve` (avviato 2026-08-05), mentre il
@@ -194,7 +197,7 @@ istanze è stata effettuata in questa fase.
 | `payload/backend/prm/cli.py` | comando `firewall status` |
 | `payload/backend/prm/workloads.py` | campi di sicurezza in status/check/apply |
 | `payload/gui/pve-redis.js` | badge, colonna Sicurezza, banner, campo dettaglio |
-| `tests/test_fwstatus.py` | nuovo, 22 casi |
+| `tests/test_fwstatus.py` | nuovo, 33 casi (22 iniziali + 11 anti-falso-positivo) |
 | `tests/test_phase2.py` | adattato al nuovo flusso di verifica |
 | `tests/run-tests.sh` | aggiunto il test enforcement |
 | `README.md`, `README.en.md` | sezione "Stato di enforcement del firewall" |
