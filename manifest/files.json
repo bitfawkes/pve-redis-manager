@@ -5,7 +5,7 @@
     "/root/pve-redis-manager/requirements.txt": "file 0644",
     "/root/pve-redis-manager/bin/prm": "exec 0755 (CLI)",
     "/root/pve-redis-manager/bin/prm-ui-patch": "exec 0755 (riapplica UI/API2 dopo aggiornamenti PVE)",
-    "/root/pve-redis-manager/prm/": "pacchetto Python completo (21 moduli)",
+    "/root/pve-redis-manager/prm/": "pacchetto Python completo (22 moduli, inclusi health.py)",
     "/root/pve-redis-manager/share/pve-redis.js": "file 0644 (UI ExtJS, sorgente)",
     "/root/pve-redis-manager/share/API2/Redis.pm": "file 0644 (proxy Perl, sorgente)",
     "/root/pve-redis-manager/share/patches/": "patch deterministiche index.html.tpl e API2.pm",
@@ -46,6 +46,7 @@
     "/run/pve-redis/<istanza>.pid, .sock (ricreati a ogni avvio via tmpfiles)",
     "/etc/tmpfiles.d/pve-redis.conf (persistenza /run dopo i riavvii)",
     "/etc/systemd/system/pveredis-<istanza>.service",
+    "/etc/systemd/system/pveredis-backup-<istanza>.timer + .service (backup automatici, policy per istanza)",
     "utente di sistema rds-<istanza>, gruppo redismgr"
   ],
   "runtime_created_by_installer": [
@@ -54,7 +55,8 @@
     "/etc/sysctl.d/99-redis-overcommit.conf e /etc/pve-redis/sysctl-overcommit.prev (stato overcommit, ripristinati dall'uninstaller)",
     "$PRM_HOME/var/pve-ui/*.orig (originali PVE prima della patch)",
     "$PRM_HOME/var/install-report.txt (report dell'ultima installazione)",
+    "$PRM_HOME/var/LAST_BACKUP (puntatore ultimo backup valido, gestito dal manager)",
     "/var/log/pve-redis-install.log (log dell'installer)"
   ],
-  "integration_version": "1.1.0"
+  "integration_version": "1.2.0"
 }

@@ -2,6 +2,62 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.2.0] - 2026-12-05
+
+Persistenza, backup e disaster recovery:
+
+- **Profili di persistenza** completi: `cache` (persistenza opzionale),
+  `standard` (RDB configurabile + AOF `everysec`, nuovo profilo built-in),
+  `high-durability` (AOF `always` con controlli storage: filesystem non
+  durevole segnalato, probe di fsync sulla directory dati).
+- **Verifica conformità profilo ↔ configurazione reale** (disco + runtime):
+  nuovo endpoint `GET /instances/{name}/persistence`, comando
+  `prm instance persistence`, stato e drift mostrati nel dettaglio istanza
+  della WebUI. Il profilo dichiarato viene aggiornato solo dopo
+  l'applicazione riuscita della modifica.
+- **Salute persistenza e allarmi** (`prm/health.py`): errori BGSAVE/AOF/
+  fsync (PRS-001/002/003/009), coerenza `appendonly` (PRS-005), rischio
+  perdita dati (PRS-006), spazio insufficiente (PRS-004), problemi di
+  recovery nel log (PRS-008), istanza non attiva (PRS-007). Allarmi
+  registrati nel DB metriche con transizioni nel log eventi, endpoint
+  `GET /persistence/alerts`, valutazione periodica nel collettore metriche.
+- **Backup automatici con timer systemd**: policy per istanza
+  (`backup_policy`: enabled/frequency/mode/keep), unit
+  `pveredis-backup-<istanza>.timer` + service (`RandomizedDelaySec`,
+  `Persistent=true`), retention per istanza, API
+  `GET/PUT /instances/{name}/backup-policy` e `POST .../backup-policy/run`,
+  CLI `prm backup policy|run`, pulsanti "Policy backup" ed "Esegui ora"
+  nella WebUI. Rimozione timer a eliminazione istanza e in disinstallazione.
+- **Fix `LAST_BACKUP`**: il puntatore era un residuo che indicava directory
+  di rollback del deploy. Ora è scritto solo dal modulo backup con percorso
+  `backups/<istanza>/<id>` sempre convalidato (puntatori orfani scartati);
+  azzerato su delete/retention; sanificato in upgrade/repair.
+- **Backup rafforzati**: manifest `SHA256SUMS`, metadati dataset (DBSIZE per
+  db), `format: 2`, verifica post-creazione immediata.
+- **Restore completo**: su nuova istanza vengono importati anche
+  configurazione e utenti ACL del backup (identità e credenziali sempre
+  rigenerate); verifica post-restore del dataset (match atteso/effettivo)
+  anche per il restore in loco.
+- **Fix bug reali emersi dai test**: `RedisConf.set` serializzava valori
+  vuoti senza argomenti (config non caricabile: `save ""`,
+  `notify-keyspace-events ""`); il restore su nuova istanza parseava il
+  percorso della config come testo; `prm config apply/rollback/list`
+  falliva con "istanza 'None'"; `prm` non risolveva i symlink; CLI exit
+  code non-zero su errore.
+- **Metriche di latenza**: `GET /instances/{name}/latency` e
+  `prm instance latency` calcolano p50/p75/p90/p95/p99/p99.9 dal
+  `LATENCY HISTOGRAM` di Redis 8 (coppie usec/cumulato aggregate tra i
+  comandi), senza alcun `LATENCY RESET`.
+- **Test**: `tests/test_persistence.py` (profili, conformità, LAST_BACKUP,
+  retention, parser ACL, timer) e `tests/test_backup_timer.py` (sync unit,
+  policy) + `tests/dr_isolated.sh`: matrice DR su istanze temporanee
+  isolate (T01–T13: profili, persistenza dopo restart, kill -9 con recovery
+  AOF/RDB, cache volatile, backup/checksum/manifest, restore con match
+  dataset, retention, timer systemd, spazio insufficiente, errori di
+  scrittura con risoluzione allarme, drift profilo, throughput e latenza
+  p50/p95/p99). Override `PRM_SYS_*`/`PRM_UNIT_PREFIX`/`PRM_TMPFILES_SKIP`
+  per l'isolamento dei test.
+
 ## [1.1.0] - 2026-12-04
 
 Distribuzione, installer e persistenza delle istanze dopo il riavvio:

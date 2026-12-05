@@ -157,6 +157,59 @@ Nella WebUI: **nodo pve → Redis** (tra Ceph e Replication).
 - Le password ACL Redis sono memorizzate **solo come hash SHA-256** (`redis-cli` è invocato con `REDISCLI_AUTH`, mai password negli argomenti).
 - Nessun segreto, token o credenziale è contenuto nel repository.
 
+## Persistenza, backup e recovery (1.2.0)
+
+**Profili di persistenza** applicabili a ogni istanza (creazione o via
+`Istanza → Configurazione → profilo`):
+
+| Profilo | RDB | AOF | fsync | Uso |
+|---|---|---|---|---|
+| `cache` | disabilitato (`save ""`) | no | — | cache volatile (persistenza opzionale) |
+| `standard` | configurabile (`save 900 1 300 10`) | sì | `everysec` | uso generale |
+| `high-durability` | `save 300 1` + `stop-writes-on-bgsave-error` | sì | `always` | dati critici |
+
+La **conformità profilo ↔ configurazione reale** (disco + runtime) è
+verificata da `GET /instances/{name}/persistence` (API), da
+`prm instance persistence <nome>` (CLI) e mostrata nel dettaglio istanza
+della WebUI: ogni divergenza (drift) è segnalata con l'elenco delle direttive
+fuori profilo.
+
+**Salute della persistenza e allarmi**: il manager controlla stato
+BGSAVE/AOF (`rdb_last_bgsave_status`, `aof_last_write_status`,
+`aof_last_bgrewrite_status`), coerenza `appendonly` runtime, rischio perdita
+dati (scritture non salvate senza AOF), spazio libero (margine 2× maxmemory),
+un probe di fsync nella directory dati e marker di errore di recovery nel log.
+Gli allarmi (`PRS-001`…`PRS-010`) sono registrati con transizioni nel log
+eventi e consultabili da `GET /persistence/alerts`. Con `appendfsync always`
+il filesystem viene verificato (tmpfs/overlay/nfs non danno alcuna garanzia
+contro la perdita di alimentazione: RPO 0 non è mai dichiarato per fede).
+
+**Backup** (API `POST /instances/{name}/backups`, card Backup della WebUI,
+`prm backup create`): BGSAVE/BGREWRITEAOF + copia consistente di RDB, AOF,
+`redis.conf` e `users.acl`, con checksum SHA-256 per file, manifest
+`SHA256SUMS`, verifica immediata (`redis-check-rdb`/`redis-check-aof`),
+metadati del dataset e puntatore `$PRM_HOME/var/LAST_BACKUP` (sempre
+convalidato: mai percorsi orfani o di rollback).
+
+**Backup automatici**: policy per istanza (`GET/PUT
+/instances/{name}/backup-policy`) con frequenza (`hourly`/`daily`/`weekly`),
+modalità (`full`/`rdb`/`aof`) e retention dedicata; genera un **timer
+systemd** `pveredis-backup-<istanza>.timer` (con `RandomizedDelaySec` e
+`Persistent=true`) e il relativo service. `prm backup policy …`, pulsanti
+"Policy backup" ed "Esegui ora" nella WebUI.
+
+**Restore**: anteprima (integrità + compatibilità), conferma esplicita,
+ripristino in loco con rollback automatico oppure su **nuova istanza
+dedicata** (configurazione e utenti ACL del backup importati, credenziali
+sempre rigenerate), verifica post-restore del dataset (DBSIZE atteso vs
+effettivo). Riparazione AOF esplicita e separata (`repair`), mai sul file
+originale.
+
+Test di riferimento: `tests/dr_isolated.sh` (matrice DR su istanze
+temporanee isolate: profili, persistenza dopo restart, kill -9 con recovery
+AOF/RDB, backup/checksum/restore, retention, timer, spazio insufficiente,
+errori di scrittura, drift, latenza p50/p95/p99).
+
 ## Backup e rollback
 
 - Prima di ogni patch, l'installer salva gli originali in `$PRM_HOME/var/pve-ui/*.orig`.
