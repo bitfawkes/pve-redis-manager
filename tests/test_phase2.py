@@ -100,6 +100,14 @@ class Phase2FixTests(unittest.TestCase):
         with patch.object(workloads, "plan_network_policy",
                           return_value=[entry]), \
              patch.object(workloads, "_fw_enabled", return_value=True), \
+             patch.object(importlib.import_module("prm.fwstatus"),
+                          "security_state",
+                          return_value={"firewall_status": "enforced",
+                                        "configured": True,
+                                        "enforced": True,
+                                        "secure": True,
+                                        "reason": "ok",
+                                        "checked_at": "t"}), \
              patch.object(workloads.subprocess, "run",
                           side_effect=[get_none, create_ok, get_ok]):
             out = workloads.apply_network_policy()
@@ -124,11 +132,19 @@ class Phase2FixTests(unittest.TestCase):
         with patch.object(workloads, "plan_network_policy",
                           return_value=[entry]), \
              patch.object(workloads, "_fw_enabled", return_value=True), \
+             patch.object(importlib.import_module("prm.fwstatus"), "security_state",
+                          return_value={"firewall_status": "enforced",
+                                        "configured": True,
+                                        "enforced": True,
+                                        "secure": True,
+                                        "reason": "ok",
+                                        "checked_at": "t"}) as sec, \
              patch.object(workloads.subprocess, "run",
                           side_effect=[get_existing]) as run:
             out = workloads.apply_network_policy()
         self.assertTrue(out[0]["applied"])
         self.assertEqual(run.call_count, 1)  # solo la GET: nessun duplicato
+        self.assertEqual(sec.call_count, 1)
 
     def test_firewall_apply_does_not_claim_success_on_failure(self):
         workloads = importlib.import_module("prm.workloads")
@@ -143,7 +159,15 @@ class Phase2FixTests(unittest.TestCase):
         with patch.object(workloads, "plan_network_policy",
                           return_value=[entry]), \
              patch.object(workloads, "_fw_enabled", return_value=True), \
+             patch.object(importlib.import_module("prm.fwstatus"),
+                          "security_state") as fw, \
              patch.object(workloads.subprocess, "run", return_value=failed):
+            fw.return_value = {"firewall_status": "enforced",
+                                              "configured": True,
+                                              "enforced": True,
+                                              "secure": True,
+                                              "reason": "ok",
+                                              "checked_at": "t"}
             with self.assertRaises(RuntimeError):
                 workloads.apply_network_policy()
 

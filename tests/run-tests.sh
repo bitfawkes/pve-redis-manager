@@ -52,6 +52,7 @@ if python3 tests/test_phase4.py >/dev/null 2>&1; then ok "test fase 4 (redact/ma
 if python3 tests/test_persistence.py >/dev/null 2>&1; then ok "test persistenza (profili/conformità/LAST_BACKUP/timer)"; else ko "test persistenza"; fi
 if python3 tests/test_backup_timer.py >/dev/null 2>&1; then ok "test timer backup (sync/policy/unit)"; else ko "test timer backup"; fi
 if python3 tests/test_workloads.py >/dev/null 2>&1; then ok "test workload (perms/guest_bind/revoca/network-policy)"; else ko "test workload"; fi
+if python3 tests/test_fwstatus.py >/dev/null 2>&1; then ok "test enforcement firewall (configured/enforced/blocked fail-closed)"; else ko "test enforcement firewall"; fi
 if python3 tests/test_concurrency.py >/dev/null 2>&1; then ok "concorrenza interprocesso (150 aggiornamenti)"; else ko "concorrenza interprocesso"; fi
 if [ -x /root/pve-redis-manager/venv/bin/python ]; then
     /root/pve-redis-manager/venv/bin/python tests/test_api_routes.py >/dev/null 2>&1 \
