@@ -2184,7 +2184,7 @@ Ext.define('PVE.redis.CardInstances', {
         });
         me.detail = Ext.create('Ext.form.Panel', {
             region: 'south',
-            height: 190,
+            height: 250,
             split: true,
             title: gettext('Dettagli istanza'),
             iconCls: 'fa fa-info-circle',
@@ -2211,10 +2211,14 @@ Ext.define('PVE.redis.CardInstances', {
                   itemId: 'd-unit', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Profilo'),
                   itemId: 'd-prof', columnWidth: 0.33, labelWidth: 110 },
+                { xtype: 'displayfield', fieldLabel: gettext('Persistenza'),
+                  itemId: 'd-pers', columnWidth: 0.66, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Descrizione'),
                   itemId: 'd-desc', columnWidth: 0.66, labelWidth: 110 },
                 { xtype: 'box', itemId: 'd-memwarn', columnWidth: 1,
                   style: 'color:#ce3c3c; padding-top:4px;' },
+                { xtype: 'box', itemId: 'd-perswarn', columnWidth: 1,
+                  style: 'color:#ce3c3c; padding-top:2px;' },
             ],
         });
         me.items = [me.grid, me.detail];
@@ -2264,6 +2268,36 @@ Ext.define('PVE.redis.CardInstances', {
         set('#d-unit', 'pveredis-' + (d.name || '') + '.service');
         set('#d-prof', d.profile || '-');
         set('#d-desc', d.description || '-');
+        // persistenza: conformità profilo + salute RDB/AOF (endpoint dedicato)
+        me.currentName = d.name || null;
+        set('#d-pers', '-');
+        var persWarn = me.detailFields['#d-perswarn'];
+        if (persWarn) { persWarn.update(''); }
+        if (!d.name) { return; }
+        PVE.redis.API.q('/instances/' + encodeURIComponent(d.name) +
+                        '/persistence').then(function(r) {
+            if (me.currentName !== d.name) { return; }
+            var c = (r && r.conformance) || {};
+            var h = (r && r.health) || {};
+            var txt = (c.profile || '-') + ' → ' + (c.status || '-');
+            if (h.status && h.status !== 'ok') {
+                txt += ' — ' + gettext('salute') + ': ' + h.status;
+            }
+            set('#d-pers', txt);
+            if (persWarn) {
+                var msgs = [];
+                if (c.status === 'drift') {
+                    (c.mismatches || []).forEach(function(m) {
+                        msgs.push('\u26a0 ' + Ext.htmlEncode(m.message));
+                    });
+                }
+                (h.alerts || []).forEach(function(a) {
+                    msgs.push((a.level === 'critical' ? '\u26d4 ' : '\u26a0 ') +
+                              a.code + ': ' + Ext.htmlEncode(a.message));
+                });
+                persWarn.update(msgs.join('<br>'));
+            }
+        }).catch(function() {});
     },
 });
 
@@ -3658,6 +3692,27 @@ Ext.define('PVE.redis.CardBackup', {
                             });
                     },
                 },
+                '-',
+                {
+                    text: gettext('Policy backup'), iconCls: 'fa fa-clock-o',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        if (!i) { return; }
+                        me.policyWindow(i.get('name'));
+                    },
+                },
+                {
+                    text: gettext('Esegui ora'), iconCls: 'fa fa-play',
+                    handler: function() {
+                        var i = me.selectedInst();
+                        if (!i) { return; }
+                        PVE.redis.API.post('/instances/' +
+                            encodeURIComponent(i.get('name')) +
+                            '/backup-policy/run')
+                            .then(function() { me.reloadBackups(); })
+                            .catch(me.apiError);
+                    },
+                },
                 '->',
                 {
                     text: gettext('Aggiorna'), iconCls: 'fa fa-refresh',
@@ -3755,6 +3810,80 @@ Ext.define('PVE.redis.CardBackup', {
                 ],
             }],
         });
+        win.show();
+    },
+
+    policyWindow: function(name) {
+        var me = this;
+        var win = Ext.create('Ext.window.Window', {
+            title: gettext('Policy backup automatici') + ' - ' + name,
+            width: 480, modal: true, layout: 'fit',
+            items: [{
+                xtype: 'form', bodyPadding: 10,
+                defaults: { labelWidth: 160, anchor: '100%' },
+                items: [
+                    { xtype: 'checkbox', name: 'enabled', fieldLabel:
+                      gettext('Backup automatici (timer systemd)') },
+                    { xtype: 'combobox', name: 'frequency',
+                      fieldLabel: gettext('Frequenza'), value: 'daily',
+                      editable: false, forceSelection: true,
+                      store: ['hourly', 'daily', 'weekly'],
+                      queryMode: 'local' },
+                    { xtype: 'combobox', name: 'mode',
+                      fieldLabel: gettext('Modalità'), value: 'full',
+                      editable: false, forceSelection: true,
+                      store: ['full', 'rdb', 'aof'],
+                      queryMode: 'local' },
+                    { xtype: 'numberfield', name: 'keep',
+                      fieldLabel: gettext('Retention (n. backup)'),
+                      minValue: 1, maxValue: 5000, value: 7,
+                      emptyText: gettext('globale (backup_keep)'),
+                      allowBlank: true },
+                    { xtype: 'displayfield', name: 'next_run',
+                      fieldLabel: gettext('Prossima esecuzione'),
+                      value: '-' },
+                ],
+                buttons: [
+                    { text: gettext('Annulla'), handler: function() {
+                        win.close();
+                    } },
+                    { text: gettext('Salva'), handler: function() {
+                        var form = win.down('form').getForm();
+                        if (!form.isValid()) { return; }
+                        var v = form.getValues();
+                        var body = { enabled: !!v.enabled,
+                                     frequency: v.frequency,
+                                     mode: v.mode,
+                                     keep: v.keep ? parseInt(v.keep, 10)
+                                          : null };
+                        PVE.redis.API.put('/instances/' +
+                            encodeURIComponent(name) + '/backup-policy', body)
+                            .then(function(d) {
+                                win.close();
+                                if (d && d.next_run) {
+                                    Ext.Msg.alert(gettext('Policy salvata'),
+                                        gettext('Prossima esecuzione') + ': ' +
+                                        d.next_run);
+                                }
+                            }).catch(me.apiError);
+                    } },
+                ],
+            }],
+        });
+        PVE.redis.API.q('/instances/' + encodeURIComponent(name) +
+                        '/backup-policy').then(function(p) {
+            if (win.destroyed) { return; }
+            var form = win.down('form').getForm();
+            if (p.enabled !== undefined) {
+                form.setValues({
+                    enabled: !!p.enabled,
+                    frequency: p.frequency || 'daily',
+                    mode: p.mode || 'full',
+                    keep: p.keep || null,
+                    next_run: p.next_run || '-',
+                });
+            }
+        }).catch(me.apiError);
         win.show();
     },
 
