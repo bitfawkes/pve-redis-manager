@@ -68,6 +68,7 @@ BASE = {
     ("modinfo",): (0, "/lib/modules/7.0.14-31-pve/xt_x.ko\n", ""),
     ("iptables", "--version"): (0, "iptables v1.8.11 (legacy)\n", ""),
     ("iptables", "-S"): (0,
+        "-N PVEFW-FORWARD\n-N PVEFW-INPUT\n-N PVEFW-OUTPUT\n"
         "-N PVEFW-1300-IN\n-N PVEFW-1300-OUT\n"
         "-A PVEFW-1300-IN -j CONNMARK --set-mark 1300\n"
         "-A PVEFW-1300-OUT -j CONNMARK --set-mark 1300\n", ""),
@@ -76,7 +77,31 @@ BASE = {
 
 NO_VM_RULES = dict(BASE)
 NO_VM_RULES[("iptables", "-S")] = (
-    0, "-N PVEFW-9999-IN\n-A PVEFW-9999-IN -j CONNMARK --set-mark 9999\n", "")
+    0, "-N PVEFW-FORWARD\n-N PVEFW-9999-IN\n"
+       "-A PVEFW-9999-IN -j CONNMARK --set-mark 9999\n", "")
+
+# servizio attivo e moduli ok, ma NESSUN ruleset applicato (falso positivo)
+NO_RULESET = dict(BASE)
+NO_RULESET[("iptables", "-S")] = (0, "", "")
+
+# iptables -S fallito (permessi/timeout) ma con output parziale
+IPTABLES_FAILED = dict(BASE)
+IPTABLES_FAILED[("iptables", "-S")] = (1, "-N PVEFW-FORWARD\n", "denied")
+
+# lsmod e modinfo non eseguibili: stato moduli NON determinabile
+LSMOD_UNKNOWN = dict(BASE)
+LSMOD_UNKNOWN[("lsmod",)] = (127, "", "lsmod: command not found")
+LSMOD_UNKNOWN[("modinfo",)] = (127, "", "modinfo: command not found")
+
+# entrambi i servizi attivi: backend ambiguo
+BOTH_ACTIVE = dict(BASE)
+BOTH_ACTIVE[("systemctl", "is-active", "proxmox-firewall")] = (
+    0, "active\n", "")
+
+# systemctl non eseguibile (rc inatteso): servizio non determinabile
+SYSTEMCTL_BROKEN = dict(BASE)
+SYSTEMCTL_BROKEN[("systemctl", "is-active", "pve-firewall")] = (
+    127, "", "systemctl: command not found")
 
 NO_SLOW_MODULES = dict(BASE)
 NO_SLOW_MODULES[("lsmod",)] = (
@@ -93,6 +118,13 @@ NFT_BASE[("nft", "list", "ruleset")] = (
 NFT_NO_RULES = dict(NFT_BASE)
 NFT_NO_RULES[("nft", "list", "ruleset")] = (
     0, "table inet proxmox-firewall {\n  chain base { }\n}\n", "")
+
+NFT_NO_TABLE = dict(NFT_BASE)
+NFT_NO_TABLE[("nft", "list", "ruleset")] = (
+    0, "table inet f2b-table {\n  chain f2b { }\n}\n", "")
+
+NFT_UNREADABLE = dict(NFT_BASE)
+NFT_UNREADABLE[("nft", "list", "ruleset")] = (1, "", "Operation not permitted")
 
 
 def run_status(rules, vmids=None, flag_exists=False, mod_dir=True,
@@ -135,7 +167,7 @@ class TestBasicStates(unittest.TestCase):
         s = run_status(r, vmids=[1300])
         self.assertEqual(s["firewall_status"], F.BLOCKED)
         self.assertFalse(s["secure"])
-        self.assertIn("nessun servizio", s["reason"])
+        self.assertIn("servizio firewall non attivo", s["reason"])
 
     def test_apply_errors_is_blocked(self):
         r = dict(BASE)
@@ -223,17 +255,95 @@ class TestNftBackend(unittest.TestCase):
         self.assertFalse(s["secure"])
 
     def test_backend_switch_flag_forces_iptables(self):
-        r = dict(NFT_BASE)
-        r[("systemctl", "is-active", "pve-firewall")] = (0, "active\n", "")
+        # flag presente + solo pve-firewall attivo -> backend iptables
+        r = dict(BASE)
+        r[("systemctl", "is-active", "proxmox-firewall")] = (3, "inactive\n", "")
         s = run_status(r, vmids=[1300], flag_exists=True)
         self.assertIn("iptables", s["details"]["backend"]["backend"])
         self.assertTrue(s["details"]["backend"]["nft_force_disable_flag"])
 
+    def test_flag_with_nft_service_active_is_blocked(self):
+        # flag scritte ma servizio nft ancora attivo: stato incoerente
+        s = run_status(NFT_BASE, vmids=[1300], flag_exists=True)
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+
     def test_nft_binary_absent_falls_back(self):
         r = dict(NFT_BASE)
         r[("systemctl", "is-active", "pve-firewall")] = (0, "active\n", "")
+        r[("systemctl", "is-active", "proxmox-firewall")] = (3, "inactive\n", "")
         s = run_status(r, vmids=[1300], nft_bin=False)
         self.assertIn("iptables", s["details"]["backend"]["backend"])
+
+
+class TestDangerousFalsePositives(unittest.TestCase):
+    """I falsi ENFORCED piu' pericolosi: nessuno deve passare."""
+
+    def test_active_service_without_ruleset_is_blocked(self):
+        # servizio attivo e moduli ok, ma nessun ruleset applicato
+        s = run_status(NO_RULESET, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+        self.assertFalse(s["details"]["ruleset_applied"])
+
+    def test_ruleset_without_pve_chains_is_blocked(self):
+        # catene esistenti ma NON di PVE (es. solo docker/fail2ban)
+        r = dict(BASE)
+        r[("iptables", "-S")] = (
+            0, "-N DOCKER\n-N f2b-sshd\n-A DOCKER -j ACCEPT\n"
+               "-A INPUT -j f2b-sshd\n", "")
+        s = run_status(r, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+        self.assertIn("PVEFW", s["reason"])
+
+    def test_iptables_failure_is_blocked(self):
+        # comando fallito con output parziale: mai ENFORCED
+        s = run_status(IPTABLES_FAILED, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+
+    def test_empty_output_is_not_enforcement(self):
+        # rc=0 ma output vuoto non prova nulla
+        r = dict(BASE)
+        r[("iptables", "-S")] = (0, "   \n", "")
+        s = run_status(r, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+
+    def test_undeterminable_modules_is_blocked(self):
+        s = run_status(LSMOD_UNKNOWN, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+        self.assertTrue(s["details"]["unknown_modules"])
+
+    def test_ambiguous_backend_is_blocked(self):
+        # pve-firewall e proxmox-firewall entrambi attivi
+        s = run_status(BOTH_ACTIVE, vmids=[1300])
+        self.assertEqual(s["details"]["backend"]["backend"], "unknown")
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+        self.assertIn("backend", s["reason"])
+
+    def test_systemctl_failure_is_blocked(self):
+        s = run_status(SYSTEMCTL_BROKEN, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+
+    def test_nft_without_proxmox_table_is_blocked(self):
+        s = run_status(NFT_NO_TABLE, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+
+    def test_nft_unreadable_is_blocked(self):
+        s = run_status(NFT_UNREADABLE, vmids=[1300])
+        self.assertEqual(s["firewall_status"], F.BLOCKED)
+        self.assertFalse(s["secure"])
+
+    def test_node_only_requires_applied_ruleset(self):
+        s = run_status(BASE)
+        self.assertEqual(s["firewall_status"], F.ENFORCED)
+        self.assertTrue(s["details"]["ruleset_applied"])
 
 
 class TestFailClosedInvariant(unittest.TestCase):
@@ -258,6 +368,12 @@ class TestFailClosedInvariant(unittest.TestCase):
             ("rules not applied", NO_VM_RULES, {}),
             ("rules unreadable", unread, {}),
             ("nft no rules", NFT_NO_RULES, {}),
+            ("no ruleset", NO_RULESET, {}),
+            ("iptables failed", IPTABLES_FAILED, {}),
+            ("modules unknown", LSMOD_UNKNOWN, {}),
+            ("ambiguous backend", BOTH_ACTIVE, {}),
+            ("nft no proxmox table", NFT_NO_TABLE, {}),
+            ("nft unreadable", NFT_UNREADABLE, {}),
         ]
 
     def test_never_enforced_when_uncertain(self):

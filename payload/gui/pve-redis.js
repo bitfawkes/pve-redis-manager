@@ -96,6 +96,34 @@ Ext.define('PVE.redis.Utils', {
         return '<span class="prm-err">\u26D4 ' +
             gettext('NON protetta') + '</span>';
     },
+
+    // Fail-closed: uno stato assente/incompleto non e' mai "sicuro"
+    isSecure: function(fw) {
+        return !!(fw && fw.enforced === true && fw.secure === true);
+    },
+
+    // Stato firewall validabile: evita di mostrare valori parziali
+    normalizeFirewall: function(fw) {
+        if (!fw || typeof fw !== 'object') {
+            return { firewall_status: 'blocked', secure: false,
+                     enforced: false, configured: false,
+                     reason: gettext('stato firewall non disponibile'),
+                     checked_at: '' };
+        }
+        var st = fw.firewall_status;
+        if (st !== 'enforced' && st !== 'configured' && st !== 'blocked') {
+            fw = Ext.apply({}, fw, {
+                firewall_status: 'blocked',
+                secure: false,
+                enforced: false,
+                reason: fw.reason || gettext('stato firewall non riconosciuto'),
+            });
+        }
+        if (fw.firewall_status !== 'enforced') {
+            fw = Ext.apply({}, fw, { secure: false, enforced: false });
+        }
+        return fw;
+    },
 });
 
 // ---------------------------------------------------------------------------
@@ -2347,19 +2375,16 @@ Ext.define('PVE.redis.CardInstances', {
                 });
                 // Stato firewall dell'istanza (fail-closed): mai dichiarare
                 // protetta una connessione con enforcement non verificato
-                var fw = (r && r.firewall) || null;
-                if (fw) {
-                    var fm = PVE.redis.Utils.firewallMeta(fw.firewall_status);
-                    var sec = (fw.enforced === true && fw.secure === true);
-                    set('#d-fw', fm.text + ' — ' +
-                        (sec ? gettext('protetta') : gettext('NON protetta')));
-                    if (!sec) {
-                        msgs.push('\u26d4 ' + fm.text + ': ' +
-                                  Ext.htmlEncode(fw.reason ||
-                                                 gettext('enforcement non dimostrabile')));
-                    }
-                } else {
-                    set('#d-fw', gettext('N/D'));
+                var fw = PVE.redis.Utils.normalizeFirewall(
+                    (r && r.firewall) || null);
+                var fm = PVE.redis.Utils.firewallMeta(fw.firewall_status);
+                var sec = PVE.redis.Utils.isSecure(fw);
+                set('#d-fw', fm.text + ' — ' +
+                    (sec ? gettext('protetta') : gettext('NON protetta')));
+                if (!sec) {
+                    msgs.push('\u26d4 ' + fm.text + ': ' +
+                              Ext.htmlEncode(fw.reason ||
+                                             gettext('enforcement non dimostrabile')));
                 }
                 persWarn.update(msgs.join('<br>'));
             }
@@ -3051,10 +3076,10 @@ Ext.define('PVE.redis.CardWorkloads', {
                       if (!v) { return '-'; }
                       var d = rec && rec.data ? rec.data : {};
                       var fw = d.firewall_status || d.firewall;
+                      var okSec = PVE.redis.Utils.isSecure(d);
                       var lab = fw
                           ? PVE.redis.Utils.firewallMeta(fw).text
-                          : '-';
-                      var okSec = (d.enforced === true && d.secure === true);
+                          : gettext('NON protetta');
                       return '<span class="' + (okSec ? 'prm-ok' :
                                'prm-err') + '">' +
                           (okSec ? '\u2714 ' : '\u26D4 ') +
@@ -3139,20 +3164,33 @@ Ext.define('PVE.redis.CardWorkloads', {
                                         handler: function() {
                                             PVE.redis.API.post('/workloads/network-policy/apply')
                                                 .then(function(r) {
-                                                    var failures = r.filter(function(x) {
-                                                        return x.applied === false;
+                                                    r = r || [];
+                                                    // fallita la richiesta o
+                                                    // enforcement non dimostrato
+                                                    var notEnforced = r.filter(function(x) {
+                                                        return x.applied !== true ||
+                                                               x.enforced !== true;
                                                     });
                                                     w.down('textarea').setValue(
                                                         JSON.stringify(r, null, 2));
-                                                    if (failures.length) {
-                                                        Ext.Msg.alert(gettext('Errore'),
-                                                            gettext('Una o più policy non sono state applicate.'));
+                                                    // refresh esplicito: nessuno
+                                                    // stato di sicurezza obsoleto
+                                                    if (me.reload) { me.reload(); }
+                                                    if (notEnforced.length) {
+                                                        Ext.Msg.alert(gettext('Attenzione'),
+                                                            gettext('Policy accettate ma con enforcement NON verificato (fail-closed): ') +
+                                                            notEnforced.map(function(x) {
+                                                                return x.vmid;
+                                                            }).join(', ') +
+                                                            '. Nessuna connessione è indicata come protetta.');
                                                     } else {
                                                         Ext.Msg.alert(gettext('Completato'),
-                                                            gettext('Policy di rete applicate.'));
+                                                            gettext('Policy di rete applicate e verificate.'));
                                                     }
                                                 }).catch(function(e) {
-                                                    Ext.Msg.alert(gettext('Errore'), e.message);
+                                                    if (me.reload) { me.reload(); }
+                                                    Ext.Msg.alert(gettext('Errore'),
+                                                        (e && e.message) || gettext('applicazione fallita'));
                                                 });
                                         } },
                                       { text: gettext('Chiudi'),
@@ -3192,7 +3230,12 @@ Ext.define('PVE.redis.CardWorkloads', {
     loadFirewallState: function() {
         var me = this;
         if (!me.fwBanner || me.fwBanner.destroyed) { return; }
-        PVE.redis.API.q('/firewall/status').then(function(fw) {
+        // Evita refresh concorrenti: l'ultima risposta vince, mai una vecchia
+        me.fwSeq = (me.fwSeq || 0) + 1;
+        var seq = me.fwSeq;
+        PVE.redis.API.q('/firewall/status').then(function(res) {
+            if (seq !== me.fwSeq || me.fwBanner.destroyed) { return; }
+            var fw = PVE.redis.Utils.normalizeFirewall(res);
             var m = PVE.redis.Utils.firewallMeta(fw.firewall_status);
             var txt = '<b>' + m.text + '</b>';
             if (fw.reason) {
@@ -3210,9 +3253,11 @@ Ext.define('PVE.redis.CardWorkloads', {
             me.fwBanner.update('<span style="color:' + color + ';">' +
                                txt + '</span>');
         }).catch(function(e) {
+            if (seq !== me.fwSeq || me.fwBanner.destroyed) { return; }
+            // Errore di rete: non conservare lo stato precedente (obsoleto)
             me.fwBanner.update('<span class="prm-err">' +
-                gettext('Stato firewall non determinabile') + ': ' +
-                Ext.htmlEncode(e.message || '') + '</span>');
+                gettext('Stato firewall non determinabile (NON protetta)') +
+                ': ' + Ext.htmlEncode(e.message || '') + '</span>');
         });
     },
 });

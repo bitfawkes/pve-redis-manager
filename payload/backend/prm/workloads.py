@@ -586,18 +586,38 @@ def apply_network_policy():
             failures.append(entry)
 
     # FAIL-CLOSED: "applied" (accettata da pvesh) NON significa "enforced".
-    # Si interroga il ruleset effettivo e si aggiorna firewally/enforced/secure.
+    # Si interroga il ruleset effettivo e si aggiorna enforced/secure.
+    # Il ricontrollo non deve MAI far perdere l'esito dell'applicazione:
+    # qualunque errore viene trattato come enforcement non dimostrato.
     from . import fwstatus
-    checked = fwstatus.security_state([int(e["vmid"]) for e in plan
-                                       if e.get("applied")])
+    applied_ids = []
+    for e in plan:
+        if e.get("applied"):
+            try:
+                applied_ids.append(int(e["vmid"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+    try:
+        checked = fwstatus.security_state(applied_ids) if applied_ids else {
+            "firewall_status": fwstatus.BLOCKED, "configured": True,
+            "enforced": False, "secure": False,
+            "reason": "nessuna regola applicata da verificare",
+            "checked_at": _now()}
+    except Exception as exc:      # mai dichiarare enforced su errore
+        checked = {"firewall_status": fwstatus.BLOCKED, "configured": True,
+                   "enforced": False, "secure": False,
+                   "reason": f"verifica enforcement fallita: {exc}",
+                   "checked_at": _now()}
     for entry in plan:
         entry["firewall_status"] = checked["firewall_status"]
         entry["enforced"] = bool(entry.get("applied") and
-                                  checked["enforced"])
-        entry["secure"] = bool(entry["enforced"] and checked["secure"])
+                                  checked["enforced"] and
+                                  checked["secure"])
+        entry["secure"] = bool(entry["enforced"])
         if entry.get("applied") and not entry["enforced"]:
             entry["reason"] = ("regole accettate da PVE ma non applicate/"
-                                "verificate nel ruleset: " + (checked["reason"] or ""))
+                               "verificate nel ruleset: "
+                               + (checked.get("reason") or ""))
     if failures:
         raise RuntimeError("applicazione firewall parziale o fallita: " +
                            "; ".join(f"{f['vmid']}: {f.get('errors', '?')}"

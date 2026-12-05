@@ -36,6 +36,10 @@ NFT_BIN = "/usr/libexec/proxmox/proxmox-firewall"
 # lo stateful filtering, mark/physdev/set usate dalle catene standard.
 REQUIRED_EXTENSIONS = ("connmark", "conntrack", "mark", "physdev", "set")
 
+# Il ruleset applicato da pve-firewall contiene almeno la catena base
+# PVEFW-FORWARD; la sola presenza del servizio attivo non prova nulla.
+MANAGED_RULESET_MARKERS = ("PVEFW-FORWARD", "PVEFW-INPUT", "PVEFW-OUTPUT")
+
 _LOG_MARKERS = (
     "iptables-restore: line", "nft: failed", "failed to apply",
     "status update error", "missing kernel module", "could not load match",
@@ -60,9 +64,13 @@ def _now():
 
 def _service_state(unit):
     rc, out, _ = _run(["systemctl", "is-active", unit])
-    active = out.strip() or "unknown"
+    cmd_failed = (rc not in (0, 3))  # 3 = inactive, esito valido
+    active = (out.strip() or "unknown") if not cmd_failed else "unknown"
     rc2, out2, _ = _run(["systemctl", "is-enabled", unit])
-    return {"active": active, "enabled": (out2.strip() or "unknown")}
+    en_failed = (rc2 not in (0, 1))
+    enabled = (out2.strip() or "unknown") if not en_failed else "unknown"
+    return {"active": active, "enabled": enabled,
+            "indeterminate": bool(cmd_failed or en_failed)}
 
 
 def _journal_errors(unit, minutes=15):
@@ -91,8 +99,12 @@ def modules_available(extensions=REQUIRED_EXTENSIONS):
     """Verifica che le estensioni richieste siano CARICATE o CARICABILI.
 
     Regola: caricato in lsmod -> ok; assente ma `modinfo` lo risolve nel
-    kernel in esecuzione -> ok (autoload possibile); altrimenti mancante."""
+    kernel in esecuzione -> ok (autoload possibile); altrimenti mancante.
+    Un `lsmod` non eseguibile NON viene trattato come "nessun modulo":
+    se i moduli risultano caricabili il servizio non applicherebbe il
+    ruleset, ma nessuna verifica e' andata a buon fine -> `unknown`."""
     rc, out, _ = _run(["lsmod"])
+    lsmod_ok = (rc == 0)
     loaded = set()
     for ln in out.splitlines()[1:]:
         name = ln.split()[0] if ln.split() else ""
@@ -101,13 +113,17 @@ def modules_available(extensions=REQUIRED_EXTENSIONS):
     result = {}
     for ext in extensions:
         mod = f"xt_{ext}"
-        if mod in loaded:
+        if lsmod_ok and mod in loaded:
             result[ext] = {"state": "loaded", "module": mod}
             continue
         rc, out, err = _run(["modinfo", "-F", "filename", mod])
         if rc == 0 and out.strip() and "ERROR" not in err:
             result[ext] = {"state": "available", "module": mod,
                            "path": out.strip()}
+        elif rc not in (0, 1):
+            # comando non eseguibile/timeout: esito NON determinabile
+            result[ext] = {"state": "unknown", "module": mod,
+                           "error": (err.strip() or out.strip())[:200]}
         else:
             result[ext] = {"state": "missing", "module": mod,
                            "error": (err.strip() or out.strip())[:200]}
@@ -121,17 +137,26 @@ def _iptables_cmd():
 
 
 def iptables_ruleset():
-    rc, out, _ = _run(["iptables", "-S"])
-    if rc != 0:
-        return None, out + " " + (out or "")
+    """Ruleset iptables effettivo. Ritorna (testo|None, errore)."""
+    rc, out, err = _run(["iptables", "-S"])
+    if rc != 0 or not (out or "").strip():
+        return None, (err or out or "output vuoto").strip()[:200]
     return out, ""
 
 
 def nft_ruleset():
-    rc, out, _ = _run(["nft", "list", "ruleset"])
-    if rc != 0:
+    """Ruleset nft effettivo. Ritorna testo|None (vuoto = non leggibile)."""
+    rc, out, err = _run(["nft", "list", "ruleset"])
+    if rc != 0 or not (out or "").strip():
         return None
     return out
+
+
+def _ruleset_managed_iptables(ipt_text):
+    """Il ruleset contiene le catene base generate da pve-firewall?"""
+    if not ipt_text:
+        return False
+    return any(m in ipt_text for m in MANAGED_RULESET_MARKERS)
 
 
 def _nft_proxmox_present(nft_text):
@@ -176,14 +201,25 @@ def vm_rules_present_nft(vmid, nft_text):
 def _backend_info():
     """Backend effettivo: nft se il flag force-disable assente e il binario
     proxmox-firewall esiste e il servizio nft e' attivo; altrimenti iptables
-    legacy (il backend che emette i messaggi `iptables-restore`)."""
+    legacy (il backend che emette i messaggi `iptables-restore`).
+    Backend non determinabile -> 'unknown' (il chiamante lo tratta come
+    BLOCKED: non si assume mai iptables per comodita')."""
     nft_flag = os.path.exists(NFT_DISABLE_FLAG)
     nft_bin = os.path.isfile(NFT_BIN) and os.access(NFT_BIN, os.X_OK)
     nft_svc = _service_state("proxmox-firewall")
     pve_svc = _service_state("pve-firewall")
-    if nft_bin and not nft_flag and nft_svc["active"] == "active":
+    pve_active = pve_svc["active"] == "active"
+    nft_active = nft_svc["active"] == "active"
+    if pve_active and nft_active:
+        # entrambi attivi: backend ambiguo, nessuna verifica affidabile
+        backend = "unknown"
+    elif nft_flag and nft_active:
+        # flag di force-disable scritte ma servizio nft ancora attivo:
+        # stato incoerente, il ruleset autorevole non e' determinabile
+        backend = "unknown"
+    elif nft_bin and not nft_flag and nft_active:
         backend = "nftables"
-    elif pve_svc["active"] == "active":
+    elif pve_active:
         backend = "iptables"
     elif nft_flag:
         backend = "iptables (force-disable nft presente)"
@@ -212,6 +248,7 @@ def status(vmids=None):
     mod_dir_ok, mod_dir = modules_dir_present(kernel)
     mods = modules_available()
     missing = [e for e, v in mods.items() if v["state"] == "missing"]
+    unknown_mods = [e for e, v in mods.items() if v["state"] == "unknown"]
 
     # errori recenti del servizio che sta applicando le regole
     errors = _journal_errors("pve-firewall")
@@ -220,10 +257,15 @@ def status(vmids=None):
     ipt_text, ipt_err = iptables_ruleset()
     nft_text = nft_ruleset()
 
+    backend_name = backend["backend"]
+    use_nft = (backend_name == "nftables")
+    use_iptables = backend_name.startswith("iptables")
+
     # configurazione dichiarata (file .fw del nodo/cluster e opzioni guest)
     configured_any = bool(vmids)
-    pvefw_enabled = (backend["pve_firewall"]["active"] == "active" or
-                     backend["proxmox_firewall"]["active"] == "active")
+    pve_active = backend["pve_firewall"]["active"] == "active"
+    nft_active = backend["proxmox_firewall"]["active"] == "active"
+    pvefw_enabled = pve_active or nft_active
 
     details = {
         "kernel": kernel,
@@ -231,8 +273,12 @@ def status(vmids=None):
         "modules_dir_present": mod_dir_ok,
         "modules": mods,
         "missing_modules": missing,
+        "unknown_modules": unknown_mods,
         "apply_errors": errors,
         "nft_apply_errors": nft_errors,
+        "ruleset_readable": (bool(ipt_text) if use_iptables
+                             else bool(nft_text) if use_nft else False),
+        "ruleset_applied": False,
         "backend": backend,
         "vmids": list(vmids or []),
         "per_vmid": {},
@@ -241,15 +287,36 @@ def status(vmids=None):
     reasons = []
     level = ENFORCED
 
+    if not kernel:
+        level = BLOCKED
+        reasons.append("kernel in esecuzione non determinabile (uname -r)")
     if not pvefw_enabled:
         level = BLOCKED
-        reasons.append("nessun servizio firewall attivo (pve-firewall e "
-                       "proxmox-firewall)")
+        reasons.append("servizio firewall non attivo: pve-firewall="
+                       f"{backend['pve_firewall']['active']}, "
+                       f"proxmox-firewall="
+                       f"{backend['proxmox_firewall']['active']}")
+    if backend_name == "unknown":
+        level = BLOCKED
+        if pve_active and nft_active:
+            reasons.append("backend firewall non determinabile: pve-firewall "
+                           "e proxmox-firewall entrambi attivi")
+        elif backend["nft_force_disable_flag"] and nft_active:
+            reasons.append("backend firewall non determinabile: flag "
+                           "force-disable nft presente ma servizio "
+                           "proxmox-firewall ancora attivo")
+        else:
+            reasons.append("backend firewall non determinabile: verifica "
+                           "dell'enforcement impossibile")
     if missing:
         level = BLOCKED
         reasons.append("moduli kernel mancanti per il kernel in esecuzione "
                        f"({kernel}): {', '.join(missing)}"
                        + ("" if mod_dir_ok else f" — directory {mod_dir} assente"))
+    elif unknown_mods:
+        level = BLOCKED
+        reasons.append("stato dei moduli kernel non determinabile: "
+                       + ", ".join(unknown_mods))
     elif not mod_dir_ok:
         level = BLOCKED
         reasons.append(f"directory moduli {mod_dir} assente per il kernel "
@@ -263,14 +330,38 @@ def status(vmids=None):
         reasons.append("errori recenti proxmox-firewall: "
                        + nft_errors[-1][:180])
 
+    # --- prova che il ruleset sia EFFETTIVAMENTE quello gestito da PVE ---
+    if use_iptables:
+        if not ipt_text:
+            level = BLOCKED
+            reasons.append("ruleset iptables non leggibile o vuoto"
+                           + (f": {ipt_err}" if ipt_err else ""))
+        elif not _ruleset_managed_iptables(ipt_text):
+            level = BLOCKED
+            reasons.append("ruleset iptables senza catene PVE "
+                           "(PVEFW-*): regole non applicate")
+        else:
+            details["ruleset_applied"] = True
+    elif use_nft:
+        if not nft_text:
+            level = BLOCKED
+            reasons.append("ruleset nft non leggibile o vuoto")
+        elif not _nft_proxmox_present(nft_text):
+            level = BLOCKED
+            reasons.append("ruleset nft senza tabella Proxmox: regole "
+                           "non applicate")
+        else:
+            details["ruleset_applied"] = True
+
     # verifica REGOLE EFFETTIVE per i vmid richiesti
     if configured_any:
-        use_nft = backend["backend"] == "nftables"
         for vmid in (vmids or []):
             if use_nft:
                 ok, msg = vm_rules_present_nft(vmid, nft_text)
-            else:
+            elif use_iptables:
                 ok, msg = vm_rules_present_iptables(vmid, ipt_text)
+            else:
+                ok, msg = False, "backend non determinabile"
             details["per_vmid"][str(vmid)] = {"enforced": ok, "detail": msg}
             if not ok:
                 level = BLOCKED
@@ -279,9 +370,9 @@ def status(vmids=None):
 
     # fail-closed: enforced solo se TUTTO dimostrato e nessun errore residuo
     if level == ENFORCED and not reasons:
-        reasons.append("regole applicate e verificate nel ruleset effettivo"
+        reasons.append("ruleset PVE applicato e verificato"
                        if configured_any else
-                       "servizi e moduli ok; nessuna regola per-guest richiesta")
+                       "servizi, moduli e ruleset PVE applicato")
     firewall_status = level
     configured = configured_any or pvefw_enabled
     enforced = (firewall_status == ENFORCED)

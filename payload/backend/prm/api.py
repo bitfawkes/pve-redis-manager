@@ -904,8 +904,13 @@ def workload_network(p=Depends(require_auth)):
     stato di enforcement effettivo (fail-closed)."""
     try:
         plan = wlmod.plan_network_policy()
-        security = fwmod.security_state(
-            [int(e["vmid"]) for e in plan])
+        ids = []
+        for e in plan:
+            try:
+                ids.append(int(e["vmid"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        security = fwmod.security_state(ids)
         for e in plan:
             e.update({k: security[k] for k in
                       ("firewall_status", "enforced", "secure",
