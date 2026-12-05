@@ -71,10 +71,10 @@ class Phase2FixTests(unittest.TestCase):
                           return_value={"cache-test": {}}):
             metrics.init_db()
             with metrics._conn() as c:
-                c.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)",
-                          ("cache-test", 100, 1, 100, 1, 2, 3, 4, 5, 6))
-                c.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)",
-                          ("removed", 100, 1, 100, 1, 2, 3, 4, 5, 6))
+                c.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           ("cache-test", 100, 1, 100, 1, 2, 3, 4, 5, 6, 0, 0))
+                c.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           ("removed", 100, 1, 100, 1, 2, 3, 4, 5, 6, 0, 0))
                 c.commit()
             out = metrics.overview()
         os.unlink(db)
@@ -82,16 +82,24 @@ class Phase2FixTests(unittest.TestCase):
 
     def test_firewall_apply_checks_pvesh_return_and_verifies_rule(self):
         workloads = importlib.import_module("prm.workloads")
-        rule = {"vmid": 101, "node": "pve", "type": "qemu",
-                "dport": 6399, "dest": "127.0.0.1", "action": "ACCEPT",
-                "proto": "tcp", "comment": "test"}
+        entry = {"vmid": 101, "node": "pve", "type": "qemu",
+                 "name": "x", "host": "10.0.1.1", "port": 6399,
+                 "revoked": False,
+                 "rules": [{"type": "out", "dport": 6399,
+                             "dest": "10.0.1.1", "action": "ACCEPT",
+                             "proto": "tcp", "comment": "test",
+                             "direction": "out"}]}
         get_none = MagicMock(returncode=0, stdout="[]", stderr="")
         create_ok = MagicMock(returncode=0, stdout="", stderr="")
         get_ok = MagicMock(returncode=0,
-                           stdout=json.dumps([{"action": "ACCEPT", "dport": 6399,
-                                                "dest": "127.0.0.1"}]),
+                           stdout=json.dumps([{"action": "ACCEPT",
+                                               "dport": 6399,
+                                               "type": "out",
+                                               "dest": "10.0.1.1"}]),
                            stderr="")
-        with patch.object(workloads, "plan_network_policy", return_value=[rule]), \
+        with patch.object(workloads, "plan_network_policy",
+                          return_value=[entry]), \
+             patch.object(workloads, "_fw_enabled", return_value=True), \
              patch.object(workloads.subprocess, "run",
                           side_effect=[get_none, create_ok, get_ok]):
             out = workloads.apply_network_policy()
@@ -100,15 +108,22 @@ class Phase2FixTests(unittest.TestCase):
     def test_firewall_apply_dedup_skips_existing_rule(self):
         # A11: regola equivalente già presente -> nessuna nuova creazione
         workloads = importlib.import_module("prm.workloads")
-        rule = {"vmid": 101, "node": "pve", "type": "qemu",
-                "dport": 6399, "dest": "127.0.0.1", "action": "ACCEPT",
-                "proto": "tcp", "comment": "test"}
+        entry = {"vmid": 101, "node": "pve", "type": "qemu",
+                 "name": "x", "host": "10.0.1.1", "port": 6399,
+                 "revoked": False,
+                 "rules": [{"type": "out", "dport": 6399,
+                             "dest": "10.0.1.1", "action": "ACCEPT",
+                             "proto": "tcp", "comment": "test",
+                             "direction": "out"}]}
         get_existing = MagicMock(returncode=0,
                                  stdout=json.dumps([{"action": "ACCEPT",
-                                                      "dport": 6399,
-                                                      "dest": "127.0.0.1"}]),
+                                                     "dport": 6399,
+                                                     "type": "out",
+                                                     "dest": "10.0.1.1"}]),
                                  stderr="")
-        with patch.object(workloads, "plan_network_policy", return_value=[rule]), \
+        with patch.object(workloads, "plan_network_policy",
+                          return_value=[entry]), \
+             patch.object(workloads, "_fw_enabled", return_value=True), \
              patch.object(workloads.subprocess, "run",
                           side_effect=[get_existing]) as run:
             out = workloads.apply_network_policy()
@@ -117,11 +132,17 @@ class Phase2FixTests(unittest.TestCase):
 
     def test_firewall_apply_does_not_claim_success_on_failure(self):
         workloads = importlib.import_module("prm.workloads")
-        rule = {"vmid": 101, "node": "pve", "type": "qemu",
-                "dport": 6399, "dest": "127.0.0.1", "action": "ACCEPT",
-                "proto": "tcp", "comment": "test"}
+        entry = {"vmid": 101, "node": "pve", "type": "qemu",
+                 "name": "x", "host": "10.0.1.1", "port": 6399,
+                 "revoked": False,
+                 "rules": [{"type": "out", "dport": 6399,
+                             "dest": "10.0.1.1", "action": "ACCEPT",
+                             "proto": "tcp", "comment": "test",
+                             "direction": "out"}]}
         failed = MagicMock(returncode=1, stdout="", stderr="denied")
-        with patch.object(workloads, "plan_network_policy", return_value=[rule]), \
+        with patch.object(workloads, "plan_network_policy",
+                          return_value=[entry]), \
+             patch.object(workloads, "_fw_enabled", return_value=True), \
              patch.object(workloads.subprocess, "run", return_value=failed):
             with self.assertRaises(RuntimeError):
                 workloads.apply_network_policy()

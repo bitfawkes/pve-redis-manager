@@ -20,7 +20,8 @@ ko()  { FAIL=$((FAIL + 1)); echo "  [FAIL] $1"; }
 echo "=== 1. sintassi bash ==="
 for f in install.sh uninstall.sh upgrade.sh preflight.sh \
          payload/backend/bin/prm-ui-patch tools/gen-checksums.sh \
-         tests/test-installer-e2e.sh tests/dr_isolated.sh; do
+         tests/test-installer-e2e.sh tests/dr_isolated.sh \
+         tests/net_isolated.sh; do
     if bash -n "$f" 2>/dev/null; then ok "bash -n $f"; else ko "bash -n $f"; fi
 done
 
@@ -50,6 +51,7 @@ if python3 tests/test_phase3.py >/dev/null 2>&1; then ok "test fase 3 (default a
 if python3 tests/test_phase4.py >/dev/null 2>&1; then ok "test fase 4 (redact/mask/memory/orfani/AOF/store)"; else ko "test fase 4"; fi
 if python3 tests/test_persistence.py >/dev/null 2>&1; then ok "test persistenza (profili/conformità/LAST_BACKUP/timer)"; else ko "test persistenza"; fi
 if python3 tests/test_backup_timer.py >/dev/null 2>&1; then ok "test timer backup (sync/policy/unit)"; else ko "test timer backup"; fi
+if python3 tests/test_workloads.py >/dev/null 2>&1; then ok "test workload (perms/guest_bind/revoca/network-policy)"; else ko "test workload"; fi
 if python3 tests/test_concurrency.py >/dev/null 2>&1; then ok "concorrenza interprocesso (150 aggiornamenti)"; else ko "concorrenza interprocesso"; fi
 if [ -x /root/pve-redis-manager/venv/bin/python ]; then
     /root/pve-redis-manager/venv/bin/python tests/test_api_routes.py >/dev/null 2>&1 \
@@ -135,6 +137,17 @@ if [ "${PRM_DR_ISOLATED:-0}" = "1" ]; then
     fi
 else
     echo "  [skip] DR isolato non richiesto (PRM_DR_ISOLATED=1 per eseguirlo)"
+fi
+
+echo "=== 7. Rete isolata VM/LXC (solo con PRM_NET_ISOLATED=1) ==="
+if [ "${PRM_NET_ISOLATED:-0}" = "1" ]; then
+    if bash tests/net_isolated.sh >/dev/null 2>&1; then
+        ok "Rete isolata (guest_bind/ACL/revoca/firewall/link_down, VM+LXC reali)"
+    else
+        ko "Rete isolata (vedi output di tests/net_isolated.sh)"
+    fi
+else
+    echo "  [skip] Rete isolata non richiesta (PRM_NET_ISOLATED=1 per eseguirla; crea VM/LXC temporanee)"
 fi
 
 echo ""
