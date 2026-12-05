@@ -69,6 +69,33 @@ Ext.define('PVE.redis.Utils', {
         return '<span class="' + m.cls + '">\u25CF</span> ' +
             Ext.htmlEncode(m.text);
     },
+
+    // Stato firewall PVE (fail-closed): configured / enforced / blocked
+    firewallMeta: function(v) {
+        var map = {
+            'configured': { text: gettext('CONFIGURED'), cls: 'prm-warn' },
+            'enforced': { text: gettext('ENFORCED'), cls: 'prm-ok' },
+            'blocked': { text: gettext('BLOCKED'), cls: 'prm-err' },
+            'info': { text: gettext('N/D'), cls: 'prm-off' },
+        };
+        return map[v] || { text: v || '-', cls: 'prm-off' };
+    },
+
+    firewallRenderer: function(v) {
+        var m = PVE.redis.Utils.firewallMeta(v);
+        return '<span class="' + m.cls + '"><b>' + m.text + '</b></span>';
+    },
+
+    // Badge compatto: verde solo quando la connessione e realmente protetta
+    secureRenderer: function(rec) {
+        if (!rec) { return '-'; }
+        if (rec.enforced === true && rec.secure === true) {
+            return '<span class="prm-ok">\u2714 ' +
+                gettext('protetta') + '</span>';
+        }
+        return '<span class="prm-err">\u26D4 ' +
+            gettext('NON protetta') + '</span>';
+    },
 });
 
 // ---------------------------------------------------------------------------
@@ -2233,6 +2260,8 @@ Ext.define('PVE.redis.CardInstances', {
                   itemId: 'd-prof', columnWidth: 0.33, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Persistenza'),
                   itemId: 'd-pers', columnWidth: 0.66, labelWidth: 110 },
+                { xtype: 'displayfield', fieldLabel: gettext('Firewall / sicurezza'),
+                  itemId: 'd-fw', columnWidth: 0.66, labelWidth: 110 },
                 { xtype: 'displayfield', fieldLabel: gettext('Descrizione'),
                   itemId: 'd-desc', columnWidth: 0.66, labelWidth: 110 },
                 { xtype: 'box', itemId: 'd-memwarn', columnWidth: 1,
@@ -2316,6 +2345,22 @@ Ext.define('PVE.redis.CardInstances', {
                     msgs.push((a.level === 'critical' ? '\u26d4 ' : '\u26a0 ') +
                               a.code + ': ' + Ext.htmlEncode(a.message));
                 });
+                // Stato firewall dell'istanza (fail-closed): mai dichiarare
+                // protetta una connessione con enforcement non verificato
+                var fw = (r && r.firewall) || null;
+                if (fw) {
+                    var fm = PVE.redis.Utils.firewallMeta(fw.firewall_status);
+                    var sec = (fw.enforced === true && fw.secure === true);
+                    set('#d-fw', fm.text + ' — ' +
+                        (sec ? gettext('protetta') : gettext('NON protetta')));
+                    if (!sec) {
+                        msgs.push('\u26d4 ' + fm.text + ': ' +
+                                  Ext.htmlEncode(fw.reason ||
+                                                 gettext('enforcement non dimostrabile')));
+                    }
+                } else {
+                    set('#d-fw', gettext('N/D'));
+                }
                 persWarn.update(msgs.join('<br>'));
             }
         }).catch(function() {});
@@ -2963,23 +3008,31 @@ Ext.define('PVE.redis.CardWorkloads', {
         me.store = Ext.create('Ext.data.Store', {
             fields: ['vmid', 'type', 'name', 'status', 'node', 'binding'],
         });
+        // Banner stato enforcement firewall (CONFIGURED/ENFORCED/BLOCKED)
+        me.fwBanner = Ext.create('Ext.Component', {
+            dock: 'top',
+            padding: '4 8',
+            style: 'font-size: 12px;',
+            html: gettext('Stato firewall: verifica in corso...'),
+        });
         me.grid = Ext.create('Ext.grid.Panel', {
             border: false,
             store: me.store,
+            dockedItems: [me.fwBanner],
             columns: [
                 { text: gettext('VMID'), dataIndex: 'vmid', width: 80 },
                 { text: gettext('Tipo'), dataIndex: 'type', width: 70 },
-                { text: gettext('Nome'), dataIndex: 'name', width: 200,
+                { text: gettext('Nome'), dataIndex: 'name', width: 160,
                   renderer: function(v) { return v || '-'; } },
-                { text: gettext('Stato'), dataIndex: 'status', width: 90,
+                { text: gettext('Stato'), dataIndex: 'status', width: 80,
                   renderer: PVE.redis.Utils.statusRenderer },
-                { text: gettext('Nodo'), dataIndex: 'node', width: 120 },
+                { text: gettext('Nodo'), dataIndex: 'node', width: 90 },
                 { text: gettext('Istanza Redis'), dataIndex: 'binding',
-                  width: 150,
+                  width: 120,
                   renderer: function(v) { return (v && v.instance) || '-'; } },
-                { text: gettext('Utente ACL'), dataIndex: 'binding', width: 120,
+                { text: gettext('Utente ACL'), dataIndex: 'binding', width: 110,
                   renderer: function(v) { return (v && v.username) || '-'; } },
-                { text: gettext('Permessi'), dataIndex: 'binding', width: 110,
+                { text: gettext('Permessi'), dataIndex: 'binding', width: 100,
                   renderer: function(v) {
                       if (!v) { return '-'; }
                       var p = v.perms || 'custom';
@@ -2992,6 +3045,20 @@ Ext.define('PVE.redis.CardWorkloads', {
                 { text: gettext('Policy rete'), dataIndex: 'binding', width: 100,
                   renderer: function(v) {
                       return (v && v.net_policy) || '-';
+                  } },
+                { text: gettext('Sicurezza'), dataIndex: 'binding', width: 130,
+                  renderer: function(v, meta, rec) {
+                      if (!v) { return '-'; }
+                      var d = rec && rec.data ? rec.data : {};
+                      var fw = d.firewall_status || d.firewall;
+                      var lab = fw
+                          ? PVE.redis.Utils.firewallMeta(fw).text
+                          : '-';
+                      var okSec = (d.enforced === true && d.secure === true);
+                      return '<span class="' + (okSec ? 'prm-ok' :
+                               'prm-err') + '">' +
+                          (okSec ? '\u2714 ' : '\u26D4 ') +
+                          Ext.htmlEncode(lab) + '</span>';
                   } },
             ],
             tbar: [
@@ -3114,10 +3181,38 @@ Ext.define('PVE.redis.CardWorkloads', {
 
     reload: function() {
         var me = this;
+        me.loadFirewallState();
         PVE.redis.API.q('/workloads').then(function(list) {
             me.store.loadData(list);
         }).catch(function(e) {
             Ext.Msg.alert(gettext('Errore'), e.message);
+        });
+    },
+
+    loadFirewallState: function() {
+        var me = this;
+        if (!me.fwBanner || me.fwBanner.destroyed) { return; }
+        PVE.redis.API.q('/firewall/status').then(function(fw) {
+            var m = PVE.redis.Utils.firewallMeta(fw.firewall_status);
+            var txt = '<b>' + m.text + '</b>';
+            if (fw.reason) {
+                txt += ' — ' + Ext.htmlEncode(fw.reason);
+            }
+            if (fw.secure !== true) {
+                txt += ' <span class="prm-err">(' +
+                    gettext('fail-closed: nessuna connessione indicata come ' +
+                             'protetta') + ')</span>';
+            }
+            txt += ' <span class="prm-off">[' + (fw.checked_at || '') +
+                   ']</span>';
+            var color = fw.firewall_status === 'enforced' ? '#6fcf6f'
+                : (fw.firewall_status === 'blocked' ? '#ce3c3c' : '#e0a800');
+            me.fwBanner.update('<span style="color:' + color + ';">' +
+                               txt + '</span>');
+        }).catch(function(e) {
+            me.fwBanner.update('<span class="prm-err">' +
+                gettext('Stato firewall non determinabile') + ': ' +
+                Ext.htmlEncode(e.message || '') + '</span>');
         });
     },
 });
