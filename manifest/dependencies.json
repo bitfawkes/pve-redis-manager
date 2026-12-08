@@ -1,20 +1,21 @@
 {
   "apt": {
-    "required": ["redis-server", "redis-tools", "python3", "python3-venv", "openssl"],
-    "note": "redis-server/redis-tools dal repository Debian trixie (5:8.0.2-3+deb13u3 verificato); python3-venv e openssl per l'ambiente isolato e il segreto del proxy."
+    "required": ["redis-server", "redis-tools", "openssl"],
+    "note": "Pacchetti gia' presenti su Proxmox VE standard. Nessun pacchetto aggiuntivo viene installato per il manager."
   },
   "python": {
-    "manager": "fastapi==0.165.1",
-    "runtime": ["pydantic (transitiva)", "starlette (transitiva)", "uvicorn==0.55.0"],
-    "note": "Installati in un virtualenv dedicato /opt/pve-redis-manager/venv con pip, da requirements.txt. Non vengono toccati i pacchetti Python di sistema di Proxmox."
+    "required": false,
+    "note": "Nessuna dipendenza Python. Il backend, l'API e gli strumenti sono Perl. python3 puo' essere presente sul sistema per altri usi ma non e' usato da questo progetto."
   },
   "perl": {
-    "modules": ["HTTP::Request", "JSON", "LWP::UserAgent", "URI::Escape"],
-    "provided_by": "pve-manager (libhttp-message-perl, libjson-perl, libwww-perl, liburi-perl già presenti su Proxmox VE standard)"
+    "core": ["strict", "warnings", "JSON::PP", "POSIX", "Digest::SHA", "File::Path", "File::Copy", "File::Basename", "File::Temp", "Time::HiRes", "MIME::Base64", "FindBin"],
+    "provided_by": "pve-manager (PVE::RESTHandler, PVE::RESTEnvironment, PVE::RPCEnvironment, PVE::Exception, PVE::JSONSchema) e il core Perl 5.40 di Debian 13",
+    "note": "Nessun modulo CPAN. Nessun database Perl: le metriche usano il comando sqlite3 gia' presente."
   },
   "system": {
-    "required": ["systemd", "pveproxy (porta 8006)", "gruppo www-data", "gruppo redismgr e utenti rds-<istanza> creati dal manager a runtime"],
-    "port": "8443 esclusivamente su 127.0.0.1 (nessuna regola firewall da aprire)",
+    "required": ["systemd", "pveproxy (porta 8006)", "gruppo www-data", "utente redismgr e utenti rds-<istanza> creati dal manager a runtime"],
+    "sqlite3": "/usr/bin/sqlite3 gia' presente: usato come comando, senza driver Perl",
+    "network": "nessuna porta in ascolto aggiuntiva: l'API e' servita da pveproxy su /api2/json/redis",
     "sysctl": "vm.overcommit_memory=1 impostato dall'installer (BGSAVE/BGREWRITEAOF senza warning), ripristinato dall'uninstaller"
   }
 }

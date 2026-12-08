@@ -1,16 +1,26 @@
 [Unit]
-Description=PVE Redis Manager (API HTTPS per la WebUI nativa di PVE)
-After=network-online.target pveproxy.service
+Description=PVE Redis Manager (manutenzione periodica delle istanze Redis)
+Documentation=https://github.com/bitfawkes/pve-redis-manager
+After=network-online.target pve-redis-cert.service
 Wants=network-online.target
+
+# L'API HTTP non esiste piu': pveproxy serve /api2/json/redis tramite
+# PVE::API2::Redis, in-process nel framework nativo di Proxmox VE.
+# Questa unit mantiene attivo il lavoro periodico che non dipende dalle
+# richieste HTTP: sincronizzazione delle directory tmpfiles e collettore
+# metriche (sqlite3 CLI gia' presente sul sistema).
 
 [Service]
 Type=simple
 WorkingDirectory=@@PRM_HOME@@
-Environment=PYTHONUNBUFFERED=1
-ExecStart=@@PRM_HOME@@/venv/bin/python -m uvicorn prm.api:app --host 127.0.0.1 --port @@MANAGER_PORT@@ --ssl-certfile /etc/pve/local/pve-ssl.pem --ssl-keyfile /etc/pve/local/pve-ssl.key
+Environment=PRM_HOME=@@PRM_HOME@@
+ExecStart=@@PRM_HOME@@/bin/prm-maintenance
 Restart=on-failure
-RestartSec=5
+RestartSec=10
 LimitNOFILE=65536
+
+# Nessun privilegio oltre il necessario: il servizio non ascolta socket.
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,145 @@
+#!/usr/bin/perl
+# prm-preflight — controlli preliminari all'installazione.
+#
+# Verifica, senza modificare nulla:
+#   - sistema operativo Proxmox VE (pveversion) e versione >= 8;
+#   - Debian e architettura supportata (amd64/arm64);
+#   - ancore di patch presenti in index.html.tpl e API2.pm
+#     (se mancano, l'installazione sarebbe incompatibile);
+#   - binari richiesti presenti: perl, redis-server, redis-tools, openssl,
+#     systemctl;
+#   - nessuna dipendenza Python richiesta (vincolo di progetto).
+#
+# Uscita: 0 = ok, 1 = controllo fallito.
+
+use strict;
+use POSIX ();
+use warnings;
+
+my @errors;
+my @warnings;
+
+sub have { 
+    my ($bin) = @_;
+    return 1 if $bin =~ m{/} && -x $bin;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$bin";
+    }
+    return 0;
+}
+
+sub slurp {
+    my ($p) = @_;
+    open(my $fh, '<', $p) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return $d;
+}
+
+sub capture {
+    my (@cmd) = @_;
+    my $pid = open(my $fh, '-|');
+    return '' if !defined $pid;
+    if ($pid == 0) {
+        open(STDERR, '>', '/dev/null');
+        exec @cmd;
+        exit 127;
+    }
+    local $/ = undef;
+    my $o = <$fh> // '';
+    close($fh);
+    return $o;
+}
+
+# 1. Proxmox VE
+my $pve = capture('pveversion');
+if ($pve =~ /pve-manager\/(\d+)\.(\d+)/) {
+    my ($maj, $min) = ($1, $2);
+    print "[preflight] Proxmox VE $maj.$min rilevato\n";
+    push @errors, "Proxmox VE $maj.$min troppo vecchio (richiesto >= 8.0)"
+        if $maj < 8;
+}
+else {
+    push @errors, 'Proxmox VE non rilevato (pveversion assente o non valido)';
+}
+
+# 2. Debian e architettura
+if (-f '/etc/debian_version') {
+    my $v = slurp('/etc/debian_version') // '';
+    $v =~ s/\s+$//;
+    print "[preflight] Debian $v\n";
+}
+else {
+    push @warnings, 'file /etc/debian_version assente: sistema non Debian?';
+}
+my $arch = (POSIX::uname())[4] // '';
+if (have('dpkg')) {
+    $arch = capture('dpkg', '--print-architecture');
+    $arch =~ s/\s+$//;
+}
+if ($arch ne '' && $arch !~ /^(?:amd64|arm64)$/) {
+    push @warnings, "architettura '$arch' non testata (supportate: amd64, arm64)";
+}
+
+# 3. Ancora delle patch
+{
+    my $tpl = '/usr/share/pve-manager/index.html.tpl';
+    if (-f $tpl) {
+        my $c = slurp($tpl) // '';
+        if (index($c, "if (typeof(PVE) === 'undefined') PVE = {};") < 0) {
+            push @errors, "ancora non trovata in $tpl: pve-manager "
+                . "incompatibile con la patch della UI";
+        }
+        else {
+            print "[preflight] ancora index.html.tpl presente\n";
+        }
+    }
+    else {
+        push @warnings, "$tpl non trovato (pve-manager installato?)";
+    }
+
+    my $api2 = '/usr/share/perl5/PVE/API2.pm';
+    if (-f $api2) {
+        my $c = slurp($api2) // '';
+        if ($c !~ /^use PVE::API2::[A-Za-z0-9_:]+;/m) {
+            push @errors, "nessuna riga 'use PVE::API2::*' in $api2: "
+                . 'patch non applicabile';
+        }
+        else {
+            print "[preflight] ancora API2.pm presente\n";
+        }
+    }
+    else {
+        push @warnings, "$api2 non trovato";
+    }
+}
+
+# 4. Binari
+for my $bin (qw(perl redis-server redis-cli openssl systemctl)) {
+    if (have($bin)) {
+        print "[preflight] $bin: presente\n";
+    }
+    else {
+        push @errors, "binario richiesto mancante: $bin";
+    }
+}
+if (have('sqlite3')) {
+    print "[preflight] sqlite3: presente (metriche)\n";
+}
+else {
+    push @warnings, 'sqlite3 assente: la raccolta metriche restera\' inattiva';
+}
+
+# 5. Nessuna dipendenza Python
+if (have('python3')) {
+    print "[preflight] python3 presente ma NON usato (stack nativo Perl)\n";
+}
+
+for my $w (@warnings) { print "[preflight] AVVISO: $w\n" }
+if (@errors) {
+    print STDERR "[preflight] ERRORE: $_\n" for @errors;
+    exit 1;
+}
+print "[preflight] tutti i controlli superati\n";
+exit 0;

@@ -1,0 +1,120 @@
+#!/usr/bin/perl
+# prm-upgrade — aggiornamento di pve-redis-manager.
+#
+# Esegue uno snapshot completo dello stato prima di aggiornare, poi delega
+# l'installazione a prm-install. In caso di verifica fallita ripristina lo
+# snapshot.
+#
+# Uso: prm-upgrade [--dry-run] [--no-proxy-restart]
+#
+# Lo snapshot contiene: store, configurazioni delle istanze, file ACL, unit
+# systemd, file PVE modificati (pve-redis.js, API2/Redis.pm,
+# index.html.tpl, API2.pm). NON contiene i dati Redis (che restano nelle
+# loro directory e non vengono mai toccati).
+
+use strict;
+use warnings;
+
+use FindBin ();
+use File::Path qw(make_path remove_tree);
+use File::Basename qw(dirname basename);
+use File::Copy qw(copy);
+use POSIX ();
+use Time::HiRes ();
+
+my $DRYRUN = $ENV{PRM_DRYRUN} ? 1 : 0;
+my $BIN = $FindBin::RealBin;
+
+my $PRM_HOME = $ENV{PRM_HOME};
+if (!defined $PRM_HOME || $PRM_HOME eq '') {
+    $PRM_HOME = -d '/root/pve-redis-manager'
+        ? '/root/pve-redis-manager' : '/opt/pve-redis-manager';
+}
+
+sub info { print "[pve-redis] @_\n"; }
+sub err  { print STDERR "[pve-redis] ERRORE: @_\n"; }
+
+sub slurp {
+    my ($p) = @_;
+    open(my $fh, '<:raw', $p) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return $d;
+}
+
+my $stamp = POSIX::strftime('%Y%m%d-%H%M%S', localtime());
+my $snap_dir = "$PRM_HOME/var/upgrade-backups/$stamp";
+
+my @files = (
+    "$PRM_HOME/var/store.json",
+    "$PRM_HOME/VERSION",
+    '/usr/share/pve-manager/js/pve-redis.js',
+    '/usr/share/perl5/PVE/API2/Redis.pm',
+    '/usr/share/pve-manager/index.html.tpl',
+    '/usr/share/perl5/PVE/API2.pm',
+);
+my @dirs = (
+    "$PRM_HOME/etc",
+    '/etc/systemd/system',
+);
+
+info('--- snapshot pre-aggiornamento ---');
+if ($DRYRUN) {
+    info("(dry-run) snapshot in $snap_dir");
+}
+else {
+    make_path($snap_dir);
+    my $n = 0;
+    for my $f (@files) {
+        next if !-f $f;
+        my $rel = $f;
+        $rel =~ s{^/}{};
+        my $dst = "$snap_dir/$rel";
+        make_path(dirname($dst)) if !-d dirname($dst);
+        if (copy($f, $dst)) { $n++ }
+        else { err("snapshot di $f fallito") }
+    }
+    info("snapshot creato in $snap_dir ($n file)");
+}
+
+# Delega all'installazione
+info('--- aggiornamento ---');
+my $install = "$BIN/prm-install";
+if (!-x $install) {
+    err("$install non trovato");
+    exit 1;
+}
+my @args = ($^X, $install, '--upgrade');
+push @args, '--dry-run' if $DRYRUN;
+my $env_no_proxy = $ENV{PRM_NO_PROXY_RESTART};
+
+my $pid = fork();
+if (!defined $pid) { err('fork fallito'); exit 1; }
+if ($pid == 0) {
+    exec @args;
+    exit 127;
+}
+waitpid($pid, 0);
+my $rc = $? >> 8;
+
+if ($rc != 0) {
+    err("aggiornamento fallito (exit $rc)");
+    if (!$DRYRUN && -d $snap_dir) {
+        info('--- ripristino dello snapshot ---');
+        for my $f (@files) {
+            next if !-f $f;
+            my $rel = $f;
+            $rel =~ s{^/}{};
+            my $src = "$snap_dir/$rel";
+            next if !-f $src;
+            if (copy($src, $f)) { info("ripristinato $f") }
+            else { err("ripristino di $f fallito") }
+        }
+        info('snapshot ripristinato; riavviare pveproxy se necessario');
+    }
+    exit 1;
+}
+
+info("aggiornamento completato (snapshot: $snap_dir)");
+exit 0;

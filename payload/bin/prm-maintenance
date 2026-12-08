@@ -1,0 +1,112 @@
+#!/usr/bin/perl
+# prm-maintenance — lavoro periodico di pve-redis-manager.
+#
+# Sostituisce il lifecycle handler di FastAPI (lifespan): quello che NON
+# dipende dalle richieste HTTP.
+#
+#  1. all'avvio: sincronizza le directory /run delle istanze dopo il wipe
+#     al riavvio del nodo e rigenera /etc/tmpfiles.d/pve-redis.conf;
+#  2. ogni `Metrics::interval()` secondi: raccoglie i campioni metriche nel
+#     database sqlite esistente (tramite il comando sqlite3 gia' presente);
+#  3. ogni `Metrics::health_every()` cicli: esegue il ciclo di salute.
+#
+# Gestione dei segnali: SIGTERM/SIGINT impostano un flag; il ciclo esce in
+# modo ordinato alla prima iterazione successiva (nessun lavoro interrotto
+# a meta').
+#
+# Uso: prm-maintenance [--once]
+#   --once  esegue un solo ciclo e termina (utile nei test e nei timer).
+
+use strict;
+use warnings;
+
+use FindBin ();
+use lib "$FindBin::RealBin/../lib", "$FindBin::RealBin/../src";
+
+use Time::HiRes ();
+
+require PVE::RedisManager::Paths;
+require PVE::RedisManager::Store;
+require PVE::RedisManager::Instances;
+require PVE::RedisManager::Metrics;
+
+my $once = grep { $_ eq '--once' } @ARGV;
+
+my $stop = 0;
+$SIG{TERM} = sub { $stop = 1 };
+$SIG{INT}  = sub { $stop = 1 };
+
+sub log_info { print STDERR "[prm-maintenance] @_\n"; }
+
+sub initial_sync {
+    my $st = eval { PVE::RedisManager::Store::get_store() };
+    if (!$st) {
+        log_info('store non disponibile: tmpfiles non sincronizzati');
+        return;
+    }
+    my $ok = eval { PVE::RedisManager::Instances::sync_tmpfiles($st); 1 };
+    if (!$ok) {
+        my $e = $@;
+        $e =~ s/\s+$//;
+        log_info("sync_tmpfiles fallito: $e");
+    }
+    return;
+}
+
+sub cycle {
+    my $st = eval { PVE::RedisManager::Store::get_store() };
+    return 0 if !$st;
+
+    my $ok = eval { PVE::RedisManager::Metrics::collect($st); 1 };
+    if (!$ok) {
+        my $e = $@;
+        $e =~ s/\s+$//;
+        log_info("raccolta metriche fallita: $e");
+    }
+    return 1;
+}
+
+sub health_cycle {
+    my $st = eval { PVE::RedisManager::Store::get_store() };
+    return 0 if !$st;
+    my $ok = eval { PVE::RedisManager::Metrics::health_cycle($st); 1 };
+    if (!$ok) {
+        my $e = $@;
+        $e =~ s/\s+$//;
+        log_info("ciclo di salute fallito: $e");
+    }
+    return 1;
+}
+
+initial_sync();
+
+if ($once) {
+    cycle();
+    health_cycle();
+    exit 0;
+}
+
+# intervallo di raccolta; il ciclo di salute e' piu' rado (ogni N cicli)
+my $interval = eval { PVE::RedisManager::Metrics::interval() } || 30;
+my $health_every = eval { PVE::RedisManager::Metrics::health_every() } || 10;
+$interval     = 1 if $interval < 1;
+$health_every = 1 if $health_every < 1;
+
+log_info("avviato (intervallo ${interval}s, salute ogni $health_every cicli)");
+
+my $i = 0;
+while (!$stop) {
+    cycle();
+    $i++;
+    if ($i % $health_every == 0) {
+        health_cycle();
+    }
+    # attesa interrompibile: non blocca l'uscita ordinata
+    my $deadline = Time::HiRes::time() + $interval;
+    while (!$stop && Time::HiRes::time() < $deadline) {
+        select(undef, undef, undef, 0.5);
+    }
+}
+
+log_info('arresto ordinato');
+exit 0;

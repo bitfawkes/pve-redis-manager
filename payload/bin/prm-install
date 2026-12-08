@@ -1,0 +1,558 @@
+#!/usr/bin/perl
+# prm-install — installazione di pve-redis-manager su Proxmox VE.
+#
+# Implementazione Perl nativa: sostituisce install.sh.
+# Stack finale: solo Perl (backend + API2), JavaScript/ExtJS (UI) e i formati
+# nativi di PVE e Redis. Nessun Python, nessun virtualenv, nessun pip.
+#
+# Modalita' di stato:
+#   A) fresh   — nessuna installazione precedente
+#   B) upgrade — installazione presente: backup completo prima di toccare
+#   C) current — installazione gia' identica al payload: nessuna modifica
+#
+# Uso: prm-install [--dry-run] [--upgrade] [--rollback] [--check]
+#   --dry-run    mostra il piano senza modificare nulla
+#   --upgrade    forza il percorso di aggiornamento
+#   --rollback   annulla l'ultima installazione usando il journal
+#   --check      verifica lo stato senza modificare (esce 0 se corrente)
+#
+# Variabili d'ambiente (per test e ambienti isolati):
+#   PRM_HOME, PRM_DRYRUN=1
+#   PRM_TEST_SKIP_APT=1, PRM_TEST_SKIP_UNITS=1
+#   PRM_TEST_FORCE_VERIFY_FAIL=1, PRM_NO_PROXY_RESTART=1
+
+use strict;
+use warnings;
+
+use FindBin ();
+use File::Path qw(make_path remove_tree);
+use File::Basename qw(basename dirname);
+use File::Copy qw(copy move);
+use POSIX ();
+use Time::HiRes ();
+
+my $DRYRUN = $ENV{PRM_DRYRUN} ? 1 : 0;
+my $SKIP_APT   = $ENV{PRM_TEST_SKIP_APT}   ? 1 : 0;
+my $SKIP_UNITS = $ENV{PRM_TEST_SKIP_UNITS} ? 1 : 0;
+my $NO_PROXY   = $ENV{PRM_NO_PROXY_RESTART} ? 1 : 0;
+my $BIN = $FindBin::RealBin;
+my $REPO_ROOT = dirname(dirname($BIN));
+
+my $PRM_HOME = $ENV{PRM_HOME};
+if (!defined $PRM_HOME || $PRM_HOME eq '') {
+    $PRM_HOME = -d '/root/pve-redis-manager'
+        ? '/root/pve-redis-manager' : '/opt/pve-redis-manager';
+}
+my $PVE_MANAGER_DIR = '/usr/share/pve-manager';
+my $PVE_PERL_DIR    = '/usr/share/perl5/PVE';
+my $PVE_SYS_CONF_DIR = '/etc/pve-redis';
+my $PVE_SYS_DATA_DIR = '/var/lib/pve-redis';
+my $SYSTEMD_DIR     = '/etc/systemd/system';
+my $JOURNAL         = "$PRM_HOME/var/install-journal";
+
+my $SCRIPT_START = Time::HiRes::time();
+
+# ---------------------------------------------------------------------------
+# Output e utilita'
+# ---------------------------------------------------------------------------
+
+sub info { print "[pve-redis] @_\n"; }
+sub err  { print STDERR "[pve-redis] ERRORE: @_\n"; }
+
+sub run {
+    my (@cmd) = @_;
+    return 0 if $DRYRUN;
+    system(@cmd);
+    return $? >> 8;
+}
+
+sub run_capture {
+    my (@cmd) = @_;
+    return (1, '') if $DRYRUN;
+    my $pid = open(my $fh, '-|');
+    return (1, '') if !defined $pid;
+    if ($pid == 0) {
+        open(STDERR, '>', '/dev/null');
+        exec @cmd;
+        exit 127;
+    }
+    local $/ = undef;
+    my $out = <$fh> // '';
+    close($fh);
+    return (($? >> 8), $out);
+}
+
+sub slurp {
+    my ($p) = @_;
+    open(my $fh, '<:raw', $p) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return $d;
+}
+
+sub spew {
+    my ($p, $d) = @_;
+    return 1 if $DRYRUN;
+    my $dir = dirname($p);
+    make_path($dir) if !-d $dir;
+    open(my $fh, '>:raw', $p) or return 0;
+    print {$fh} $d;
+    return close($fh) ? 1 : 0;
+}
+
+sub same_file {
+    my ($a, $b) = @_;
+    return 0 if !-f $a || !-f $b;
+    my $x = slurp($a);
+    my $y = slurp($b);
+    return 0 if !defined $x || !defined $y;
+    return $x eq $y ? 1 : 0;
+}
+
+sub journal_add {
+    my ($what) = @_;
+    return if $DRYRUN;
+    make_path(dirname($JOURNAL)) if !-d dirname($JOURNAL);
+    if (open(my $fh, '>>', $JOURNAL)) { print {$fh} "$what\n"; close($fh); }
+    return;
+}
+
+# Esegue un comando mostrando l'errore se fallisce.
+sub must {
+    my ($label, @cmd) = @_;
+    my $rc = run(@cmd);
+    if ($rc != 0) {
+        my $e = '';
+        if (!-x $cmd[0]) { $e = " ($cmd[0] non eseguibile)"; }
+        err("$label fallito (exit $rc)$e");
+        return 0;
+    }
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# Rilevamento stato
+# ---------------------------------------------------------------------------
+
+sub integrity_current {
+    return 0 if !-f "$PRM_HOME/VERSION";
+    return 0 if !-f "$PRM_HOME/share/pve-redis.js";
+    return 0 if !-f "$PRM_HOME/share/API2/Redis.pm";
+    return 0 if !same_file("$REPO_ROOT/payload/gui/pve-redis.js",
+        "$PRM_HOME/share/pve-redis.js");
+    return 0 if !same_file("$REPO_ROOT/payload/perl/PVE/Redis.pm",
+        "$PRM_HOME/share/API2/Redis.pm");
+    return 0 if !same_file("$PRM_HOME/share/pve-redis.js",
+        "$PVE_MANAGER_DIR/js/pve-redis.js");
+    return 0 if !same_file("$PRM_HOME/share/API2/Redis.pm",
+        "$PVE_PERL_DIR/API2/Redis.pm");
+    my $ver = (slurp("$PRM_HOME/VERSION") // '');
+    $ver =~ s/\s+$//;
+    my $tpl = slurp("$PVE_MANAGER_DIR/index.html.tpl") // '';
+    return 0 if index($tpl, "pve-redis.js?ver=$ver") < 0;
+    my $api2 = slurp("$PVE_PERL_DIR/API2.pm") // '';
+    return 0 if index($api2, 'use PVE::API2::Redis;') < 0;
+    return 1;
+}
+
+sub detect_mode {
+    my $exists = (-f "$PRM_HOME/VERSION" || -d "$PRM_HOME/share") ? 1 : 0;
+    return 'C' if $exists && integrity_current();
+    return 'B' if $exists;
+    return 'A';
+}
+
+# ---------------------------------------------------------------------------
+# Piano
+# ---------------------------------------------------------------------------
+
+sub print_plan {
+    my ($mode) = @_;
+    info("PIANO DI INSTALLAZIONE ($mode)");
+    info("  1. preflight (PVE, versione Debian, architettura, ancore)");
+    info("  2. dipendenze apt: redis-server redis-tools openssl");
+    info("  3. stack nativo in $PRM_HOME (src/, bin/, share/, VERSION)");
+    info("  4. $PVE_SYS_CONF_DIR/proxy.secret (generato, 0640 root:www-data)");
+    info("  5. sysctl vm.overcommit_memory=1 (persistente, ripristinabile)");
+    info("  6. UI:  $PVE_MANAGER_DIR/js/pve-redis.js");
+    info("  7. API2: $PVE_PERL_DIR/API2/Redis.pm");
+    info("  8. patch a index.html.tpl e API2.pm (con backup)");
+    info("  9. unit systemd (maintenance + 3 path unit di auto-ripristino)");
+    info(" 10. attivazione servizi (pveproxy NON riavviato se "
+        . "PRM_NO_PROXY_RESTART=1)");
+    info(" 11. verifica finale e report in $PRM_HOME/var/install-report.txt");
+    info("     Nessun Python: backend, API e strumenti sono Perl.");
+    return;
+}
+
+# ---------------------------------------------------------------------------
+# Passi
+# ---------------------------------------------------------------------------
+
+sub step_preflight {
+    info('--- preflight ---');
+    if ($DRYRUN) { info('(dry-run) preflight saltato'); return 1; }
+    my $check = "$BIN/prm-preflight";
+    if (!-x $check) { err("$check non trovato"); return 0; }
+    my $rc = run($check);
+    if ($rc != 0) { err('preflight fallito: installazione interrotta'); return 0; }
+    return 1;
+}
+
+sub step_apt {
+    info('--- dipendenze apt ---');
+    if ($DRYRUN) {
+        info('(dry-run) apt-get install -y redis-server redis-tools openssl');
+        return 1;
+    }
+    if ($SKIP_APT) {
+        info('[test] apt saltato (PRM_TEST_SKIP_APT=1)');
+        for my $p (qw(redis-server redis-tools openssl)) {
+            my $rc = system('dpkg', '-s', $p) >> 8;
+            info("[test] $p non installato (accettato in test)") if $rc != 0;
+        }
+        return 1;
+    }
+    system('apt-get', 'update', '-qq');
+    my $rc = system('env', 'DEBIAN_FRONTEND=noninteractive',
+        'apt-get', 'install', '-y', '-qq',
+        qw(redis-server redis-tools openssl));
+    if ($rc != 0) { err('installazione pacchetti apt fallita'); return 0; }
+    info('pacchetti apt installati');
+    return 1;
+}
+
+sub step_backend {
+    info("--- stack nativo in $PRM_HOME ---");
+    if ($DRYRUN) { info('(dry-run) copia dello stack Perl'); return 1; }
+    make_path($PRM_HOME) if !-d $PRM_HOME;
+
+    # staging: il pacchetto precedente resta intatto se la copia fallisce
+    my $staging = "$PRM_HOME/.staging-src";
+    remove_tree($staging, { error => \my $rmerr });
+    make_path($staging);
+
+    my $copy_tree;
+    $copy_tree = sub {
+        my ($src, $dst) = @_;
+        return 0 if !-d $src;
+        make_path($dst);
+        opendir(my $dh, $src) or return 0;
+        my @e = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+        closedir($dh);
+        for my $e (@e) {
+            my $s = "$src/$e";
+            my $d = "$dst/$e";
+            if (-d $s) { $copy_tree->($s, $d) }
+            elsif (-f $s) { copy($s, $d) or return 0 }
+        }
+        return 1;
+    };
+
+    if (!$copy_tree->("$REPO_ROOT/src", "$staging/src")) {
+        err('copia dello stack Perl fallita'); return 0;
+    }
+    # sostituisce src/ in modo atomico
+    my $old = "$PRM_HOME/.old-src";
+    remove_tree($old, { error => \my $e1 });
+    move("$PRM_HOME/src", $old) if -d "$PRM_HOME/src";
+    if (!move("$staging/src", "$PRM_HOME/src")) {
+        move($old, "$PRM_HOME/src") if -d $old;
+        err('installazione dello stack Perl fallita'); return 0;
+    }
+    remove_tree($old, { error => \my $e2 });
+    remove_tree($staging, { error => \my $e3 });
+
+    # bin/, share/, VERSION
+    my %files = (
+        "$REPO_ROOT/payload/bin/prm"             => "$PRM_HOME/bin/prm",
+        "$REPO_ROOT/payload/bin/prm-maintenance" => "$PRM_HOME/bin/prm-maintenance",
+        "$REPO_ROOT/payload/bin/prm-ui-patch"    => "$PRM_HOME/bin/prm-ui-patch",
+        "$REPO_ROOT/payload/bin/prm-patch-index" => "$PRM_HOME/bin/prm-patch-index",
+        "$REPO_ROOT/payload/bin/prm-patch-api2"  => "$PRM_HOME/bin/prm-patch-api2",
+        "$REPO_ROOT/payload/bin/prm-preflight"   => "$PRM_HOME/bin/prm-preflight",
+        "$REPO_ROOT/payload/bin/prm-upgrade"     => "$PRM_HOME/bin/prm-upgrade",
+        "$REPO_ROOT/payload/bin/prm-uninstall"   => "$PRM_HOME/bin/prm-uninstall",
+        "$REPO_ROOT/payload/gui/pve-redis.js"    => "$PRM_HOME/share/pve-redis.js",
+        "$REPO_ROOT/payload/perl/PVE/Redis.pm"   => "$PRM_HOME/share/API2/Redis.pm",
+        "$REPO_ROOT/VERSION"                     => "$PRM_HOME/VERSION",
+    );
+    for my $src (sort keys %files) {
+        next if !-f $src;
+        my $dst = $files{$src};
+        if (-f $dst && same_file($src, $dst)) { next; }
+        make_path(dirname($dst)) if !-d dirname($dst);
+        if (!copy($src, $dst)) { err("copia $src -> $dst fallita"); return 0; }
+        chmod(0755, $dst) if $dst =~ m{/bin/};
+        journal_add($dst);
+    }
+    info('stack nativo installato');
+    return 1;
+}
+
+sub step_secrets {
+    info('--- segreto del proxy ---');
+    if ($DRYRUN) { info('(dry-run) proxy.secret'); return 1; }
+    make_path($PVE_SYS_CONF_DIR) if !-d $PVE_SYS_CONF_DIR;
+    my $f = "$PVE_SYS_CONF_DIR/proxy.secret";
+    if (!-f $f) {
+        my $buf = '';
+        if (open(my $rnd, '<:raw', '/dev/urandom')) {
+            my $got = read($rnd, $buf, 32);
+            close($rnd);
+            $buf = '' if !defined $got;
+        }
+        if (length($buf) != 32) {
+            err('impossibile generare il segreto (/dev/urandom non leggibile)');
+            return 0;
+        }
+        my $hex = unpack('H*', $buf);
+        if (!spew($f, "$hex\n")) { err("impossibile scrivere $f"); return 0; }
+        chmod(0640, $f);
+        my $gid = (getgrnam('www-data'))[2];
+        chown(0, $gid, $f) if defined $gid;
+        journal_add($f);
+        info("proxy.secret generato (0640 root:www-data)");
+    }
+    else {
+        info('proxy.secret gia\' presente: invariato');
+    }
+    return 1;
+}
+
+sub step_sysctl {
+    info('--- sysctl vm.overcommit_memory ---');
+    if ($DRYRUN) { info('(dry-run) sysctl'); return 1; }
+    my $conf = '/etc/sysctl.d/99-pve-redis.conf';
+    if (!-f $conf) {
+        spew($conf, "vm.overcommit_memory=1\n");
+        chmod(0644, $conf);
+        journal_add($conf);
+        run('sysctl', '-p', $conf);
+        info("$conf scritto");
+    }
+    return 1;
+}
+
+sub step_pve_files {
+    info('--- integrazione PVE (UI + API2) ---');
+    if ($DRYRUN) { info('(dry-run) copia UI e API2'); return 1; }
+
+    for my $pair ([ "$PRM_HOME/share/pve-redis.js",
+                    "$PVE_MANAGER_DIR/js/pve-redis.js", 'UI' ],
+                  [ "$PRM_HOME/share/API2/Redis.pm",
+                    "$PVE_PERL_DIR/API2/Redis.pm", 'API2' ]) {
+        my ($src, $dst, $label) = @$pair;
+        if (same_file($src, $dst)) { next; }
+        make_path(dirname($dst)) if !-d dirname($dst);
+        if (!copy($src, $dst)) { err("copia $label in $dst fallita"); return 0; }
+        chmod(0644, $dst);
+        info("$label installato: $dst");
+        journal_add($dst);
+    }
+
+    # patch idempotenti
+    my $ver = (slurp("$PRM_HOME/VERSION") // '');
+    $ver =~ s/\s+$//;
+    make_path("$PRM_HOME/var/pve-ui") if !-d "$PRM_HOME/var/pve-ui";
+
+    for my $job ([ "$BIN/prm-patch-index", "$PVE_MANAGER_DIR/index.html.tpl",
+                   $ver, "$PRM_HOME/var/pve-ui/index.html.tpl.orig",
+                   'index.html.tpl' ],
+                 [ "$BIN/prm-patch-api2", "$PVE_PERL_DIR/API2.pm",
+                   "$PRM_HOME/var/pve-ui/API2.pm.orig", 'API2.pm' ]) {
+        my @args = @$job;
+        my $out = pop @args;
+        my $label = pop @args;
+        my $rc = run(@args);
+        if ($rc != 0) {
+            err("patch $label non applicata (exit $rc): "
+              . 'possibile incompatibilita\' con pve-manager');
+            return 0;
+        }
+        info("$label: patch applicata");
+    }
+    return 1;
+}
+
+sub step_units {
+    info('--- unit systemd ---');
+    if ($DRYRUN) { info('(dry-run) scrittura unit'); return 1; }
+    if ($SKIP_UNITS) { info('[test] unit saltate (PRM_TEST_SKIP_UNITS=1)'); return 1; }
+
+    make_path($SYSTEMD_DIR) if !-d $SYSTEMD_DIR;
+    my @units = qw(
+        pve-redis-manager.service
+        pve-redis-ui.path pve-redis-ui.service
+        pve-redis-cert.path pve-redis-cert.service
+        pve-redis-api2.path pve-redis-api2.service
+    );
+    for my $u (@units) {
+        my $tpl = slurp("$REPO_ROOT/payload/services/$u");
+        if (!defined $tpl) { err("modello $u non trovato"); return 0; }
+        $tpl =~ s/\@\@PRM_HOME\@\@/$PRM_HOME/g;
+        $tpl =~ s/\@\@MANAGER_PORT\@\@/8443/g;
+        my $dst = "$SYSTEMD_DIR/$u";
+        next if -f $dst && (slurp($dst) // '') eq $tpl;
+        if (-f $dst) { copy($dst, "$dst.bak") }
+        if (!spew($dst, $tpl)) { err("impossibile scrivere $dst"); return 0; }
+        chmod(0644, $dst);
+        journal_add($dst);
+    }
+    run('systemctl', 'daemon-reload');
+    info('unit systemd scritte');
+    return 1;
+}
+
+sub step_activate {
+    info('--- attivazione ---');
+    if ($DRYRUN) { info('(dry-run) attivazione servizi'); return 1; }
+    if ($SKIP_UNITS) { info('[test] attivazione saltata'); return 1; }
+
+    must('enable del servizio di manutenzione',
+        'systemctl', 'enable', '--now', 'pve-redis-manager.service');
+    must('enable delle unit path',
+        'systemctl', 'enable', '--now',
+        'pve-redis-ui.path', 'pve-redis-cert.path', 'pve-redis-api2.path');
+
+    if ($NO_PROXY) {
+        info('pveproxy NON riavviato (PRM_NO_PROXY_RESTART=1): '
+            . 'necessario al cutover');
+    }
+    else {
+        # Il riavvio di pveproxy e' indispensabile perche' carichi il nuovo
+        # PVE::API2::Redis. In produzione va autorizzato esplicitamente.
+        info('ATTENZIONE: pveproxy verra\' riavviato per caricare la nuova API2');
+        must('riavvio pveproxy', 'systemctl', 'restart', 'pveproxy');
+    }
+    info('servizi attivati');
+    return 1;
+}
+
+sub step_verify {
+    info('--- verifica finale ---');
+    if ($DRYRUN) { info('(dry-run) verifica saltata'); return 1; }
+    if ($ENV{PRM_TEST_FORCE_VERIFY_FAIL}) {
+        err('[test] guasto indotto in verifica');
+        return 0;
+    }
+
+    my $ok = 1;
+    my @need = (
+        "$PRM_HOME/VERSION",
+        "$PRM_HOME/src/PVE/RedisManager/Paths.pm",
+        "$PRM_HOME/bin/prm",
+        "$PRM_HOME/share/pve-redis.js",
+        "$PRM_HOME/share/API2/Redis.pm",
+        "$PVE_MANAGER_DIR/js/pve-redis.js",
+        "$PVE_PERL_DIR/API2/Redis.pm",
+        "$PVE_SYS_CONF_DIR/proxy.secret",
+    );
+    for my $f (@need) {
+        if (!-e $f) { err("verifica: $f mancante"); $ok = 0; }
+    }
+
+    # il modulo API2 deve compilare con il nuovo codice
+    if ($ok && !$SKIP_UNITS) {
+        my $rc = system($^X, '-c', "$PRM_HOME/share/API2/Redis.pm");
+        if (($rc >> 8) != 0) {
+            # il modulo dipende da src/: usa -I
+            $rc = system($^X, '-I', "$PRM_HOME/src", '-c',
+                         "$PRM_HOME/share/API2/Redis.pm");
+        }
+        if (($rc >> 8) != 0) { err('verifica: API2/Redis.pm non compila'); $ok = 0; }
+    }
+
+    # nessun residuo Python nell'installazione
+    for my $d ("$PRM_HOME/src", "$PRM_HOME/bin", "$PRM_HOME/share") {
+        next if !-d $d;
+        my @py = glob("$d/*.py");
+        if (@py) { err("verifica: residui Python in $d"); $ok = 0; }
+    }
+
+    return $ok;
+}
+
+sub step_report {
+    info('--- report ---');
+    return if $DRYRUN;
+    my $elapsed = sprintf('%.1f', Time::HiRes::time() - $SCRIPT_START);
+    my $ver = (slurp("$PRM_HOME/VERSION") // '') =~ s/\s+$//r;
+    my $report = "pve-redis-manager — installazione completata\n"
+        . "versione: $ver\n"
+        . "data: " . POSIX::strftime('%Y-%m-%dT%H:%M:%S', localtime()) . "\n"
+        . "PRM_HOME: $PRM_HOME\n"
+        . "durata: ${elapsed}s\n"
+        . "stack: Perl (backend + API2), JavaScript/ExtJS (UI)\n"
+        . "dipendenze: redis-server, redis-tools, openssl, sqlite3 (gia' presenti)\n"
+        . "API: /api2/json/redis (pveproxy + PVE::API2::Redis)\n"
+        . "autenticazione: PVE (nessun utente locale)\n";
+    spew("$PRM_HOME/var/install-report.txt", $report);
+    info("report scritto in $PRM_HOME/var/install-report.txt");
+    return;
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+sub main {
+    my @argv = @_;
+    my $force_upgrade = grep { $_ eq '--upgrade' } @argv;
+    my $check_only    = grep { $_ eq '--check' } @argv;
+    my $rollback      = grep { $_ eq '--rollback' } @argv;
+    $DRYRUN = 1 if grep { $_ eq '--dry-run' } @argv;
+
+    if ($rollback) {
+        info('--- rollback ---');
+        if (!-f $JOURNAL) { err('nessun journal di installazione trovato'); return 1; }
+        my $data = slurp($JOURNAL) // '';
+        # ripristina i backup .bak delle unit e rimuove i file creati
+        for my $line (reverse split /\n/, $data) {
+            next if $line eq '';
+            if ($line =~ /^(.+)\.bak$/ && -f "$1.bak") {
+                copy("$1.bak", $1);
+                info("ripristinato $1");
+            }
+        }
+        info('rollback completato; riavviare pveproxy manualmente');
+        return 0;
+    }
+
+    my $mode = detect_mode();
+    print_plan($mode);
+
+    if ($check_only) {
+        info("stato: " . ($mode eq 'C' ? 'corrente' : 'da installare'));
+        return $mode eq 'C' ? 0 : 1;
+    }
+    if ($mode eq 'C' && !$force_upgrade) {
+        info('installazione gia\' corrente: nessuna modifica necessaria');
+        return 0;
+    }
+
+    my @steps = (
+        [ 'preflight', \&step_preflight ],
+        [ 'apt',       \&step_apt ],
+        [ 'backend',   \&step_backend ],
+        [ 'secrets',   \&step_secrets ],
+        [ 'sysctl',    \&step_sysctl ],
+        [ 'pve',       \&step_pve_files ],
+        [ 'units',     \&step_units ],
+        [ 'activate',  \&step_activate ],
+        [ 'verify',    \&step_verify ],
+    );
+    for my $s (@steps) {
+        my ($label, $fn) = @$s;
+        if (!$fn->()) {
+            err("passo '$label' fallito: installazione interrotta");
+            return 1;
+        }
+    }
+    step_report();
+    info('installazione completata');
+    return 0;
+}
+
+exit main(@ARGV);

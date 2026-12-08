@@ -1,0 +1,132 @@
+#!/usr/bin/perl
+# prm-uninstall — rimozione di pve-redis-manager da Proxmox VE.
+#
+# Ripristina i file di PVE modificati dall'installazione e rimuove le unit
+# systemd, mantenendo per default i dati delle istanze Redis.
+#
+# Uso: prm-uninstall [--dry-run] [--purge]
+#   --purge  rimuove anche lo stato del manager (store, metriche, backup,
+#            history). NON tocca mai le istanze Redis ne' i loro dati.
+# Uscita: 0 = ok.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use File::Path qw(remove_tree);
+use File::Basename qw(dirname);
+
+my $DRYRUN = $ENV{PRM_DRYRUN} ? 1 : 0;
+my $PURGE  = grep { $_ eq '--purge' } @ARGV;
+$DRYRUN = 1 if grep { $_ eq '--dry-run' } @ARGV;
+
+my $PRM_HOME = $ENV{PRM_HOME};
+if (!defined $PRM_HOME || $PRM_HOME eq '') {
+    $PRM_HOME = -d '/root/pve-redis-manager'
+        ? '/root/pve-redis-manager' : '/opt/pve-redis-manager';
+}
+my $PVE_MANAGER_DIR = '/usr/share/pve-manager';
+my $PVE_PERL_DIR    = '/usr/share/perl5/PVE';
+my $SYSTEMD_DIR     = '/etc/systemd/system';
+
+sub info { print "[pve-redis] @_\n"; }
+sub run  { return 0 if $DRYRUN; system(@_); return $? >> 8; }
+
+sub slurp {
+    my ($p) = @_;
+    open(my $fh, '<:raw', $p) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return $d;
+}
+
+# 1. Rimozione del tag della UI da index.html.tpl
+{
+    my $tpl = "$PVE_MANAGER_DIR/index.html.tpl";
+    if (-f $tpl) {
+        my $c = slurp($tpl) // '';
+        my $orig = $c;
+        $c =~ s{[ \t]*<script[^>]*pve-redis\.js[^>]*></script>\n}{}g;
+        if ($c ne $orig) {
+            if ($DRYRUN) { info("(dry-run) rimozione tag da $tpl") }
+            else {
+                open(my $fh, '>:raw', $tpl) or do { info("impossibile scrivere $tpl") };
+                print {$fh} $c;
+                close($fh);
+                info("tag rimosso da $tpl");
+            }
+        }
+    }
+}
+
+# 2. Rimozione della registrazione API2 (solo le righe aggiunte)
+{
+    my $api2 = "$PVE_PERL_DIR/API2.pm";
+    if (-f $api2) {
+        my $c = slurp($api2) // '';
+        my $orig = $c;
+        $c =~ s/^use PVE::API2::Redis;\n//m;
+        $c =~ s/__PACKAGE__->register_method\(\{\n[ \t]*subclass => "PVE::API2::Redis",.*?\n\}\);\n\n//s;
+        if ($c ne $orig) {
+            if ($DRYRUN) { info("(dry-run) rimozione registrazione da $api2") }
+            else {
+                open(my $fh, '>:raw', $api2) or do { info("impossibile scrivere $api2") };
+                print {$fh} $c;
+                close($fh);
+                info("registrazione Redis rimossa da $api2");
+            }
+        }
+    }
+}
+
+# 3. Rimozione dei file installati in PVE
+for my $f ("$PVE_MANAGER_DIR/js/pve-redis.js",
+           "$PVE_PERL_DIR/API2/Redis.pm") {
+    next if !-e $f;
+    if ($DRYRUN) { info("(dry-run) rimozione $f") }
+    elsif (unlink($f)) { info("rimosso $f") }
+    else { info("impossibile rimuovere $f") }
+}
+
+# 4. Unit systemd
+my @units = qw(
+    pve-redis-manager.service
+    pve-redis-ui.path pve-redis-ui.service
+    pve-redis-cert.path pve-redis-cert.service
+    pve-redis-api2.path pve-redis-api2.service
+);
+if (!$DRYRUN) {
+    for my $u (@units) {
+        system('systemctl', 'stop', $u);
+        system('systemctl', 'disable', $u);
+    }
+}
+for my $u (@units) {
+    my $f = "$SYSTEMD_DIR/$u";
+    next if !-e $f;
+    if ($DRYRUN) { info("(dry-run) rimozione $f") }
+    elsif (unlink($f)) { info("rimosso $f") }
+}
+run('systemctl', 'daemon-reload');
+
+# 5. Stato del manager (solo con --purge)
+if ($PURGE) {
+    for my $d ("$PRM_HOME/var", "$PRM_HOME/etc") {
+        next if !-d $d;
+        if ($DRYRUN) { info("(dry-run) rimozione $d") }
+        else {
+            remove_tree($d, { error => \my $e });
+            info("rimosso $d");
+        }
+    }
+    info('le istanze Redis e i loro dati NON sono stati toccati');
+}
+else {
+    info("stato del manager conservato in $PRM_HOME/var "
+        . '(usare --purge per rimuoverlo)');
+}
+
+info('disinstallazione completata; riavviare pveproxy per applicare '
+    . 'la rimozione dell\'API2');
+exit 0;
