@@ -8,3 +8,6 @@ __pycache__/
 *.orig
 *.tmp
 /backup/
+
+# Stato runtime (store, metriche, lock): mai versionato
+/var/

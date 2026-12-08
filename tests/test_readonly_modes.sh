@@ -62,8 +62,17 @@ fingerprint() {
     for p in "${UNITS[@]}"; do
         [ -e "$p" ] && sha256sum "$p" || echo "ASSENTE $p"
     done
-    # configurazioni e dati delle istanze Redis (mai toccabili)
+    # configurazioni e dati delle istanze Redis (mai toccabili).
+    #
+    # Esclusi i file scritti di continuo dal processo Redis in esecuzione:
+    # appendonly.aof* e dump.rdb cambiano per natura ad ogni comando o
+    # riscrittura AOF, quindi il loro hash non e' stabile e produrrebbe un
+    # falso positivo ("--dry-run ha modificato file") su un servizio
+    # attivo. Il test deve verificare che l'installer non tocchi la
+    # configurazione, non che Redis smetta di persistere.
     find /etc/pve-redis /var/lib/pve-redis -maxdepth 3 -type f 2>/dev/null \
+        ! -name 'appendonly.aof*' ! -name '*.incr.aof' ! -name 'dump.rdb' \
+        ! -name 'temp-*.aof' \
         | sort | xargs -r sha256sum
 }
 
