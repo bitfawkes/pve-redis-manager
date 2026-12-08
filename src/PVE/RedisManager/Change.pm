@@ -249,6 +249,19 @@ sub list_changes {
     return [ sort { ($b->{created} // '') cmp ($a->{created} // '') } @out ];
 }
 
+# Elimina una modifica in staging. Solo le modifiche NON ancora applicate
+# possono essere rimosse: una modifica applicata va prima annullata.
+sub drop_change {
+    my ($store, $cid) = @_;
+    my $ch = $store->{data}{changes}{$cid};
+    _err('modifica non trovata') if !$ch;
+    _err('solo le modifiche in staging possono essere eliminate')
+        if ($ch->{status} // '') ne 'staged';
+    delete $store->{data}{changes}{$cid};
+    $store->save();
+    return 1;
+}
+
 sub _trim_changes {
     my ($store) = @_;
     my $ch = $store->{data}{changes} // {};
