@@ -952,7 +952,7 @@ Ext.define('PVE.redis.InstancesGrid', {
         var sel = me.selected();
         var selName = sel ? sel.get('name') : null;
         return PVE.redis.API.q('/instances').then(function(list) {
-            return PVE.redis.API.q('/metrics/overview').then(function(ov) {
+            return PVE.redis.API.q('/metrics-overview').then(function(ov) {
                 var metrics = {};
                 (ov.series || []).forEach(function(m) { metrics[m.name] = m; });
                 list.forEach(function(i) {
@@ -1679,66 +1679,6 @@ Ext.define('PVE.redis.UI', {
         win.show();
     },
 
-    localUserEditor: function(user, onDone) {
-        user = user || {};
-        var win = Ext.create('Ext.window.Window', {
-            title: user.username ? gettext('Cambia password') :
-                gettext('Nuovo utente locale'),
-            modal: true, width: 460, layout: 'fit',
-            items: [{
-                xtype: 'form',
-                bodyPadding: 10,
-                defaults: { labelWidth: 140, anchor: '100%' },
-                items: [
-                    user.username ? {
-                        xtype: 'displayfield', fieldLabel: gettext('Utente'),
-                        value: user.username,
-                    } : {
-                        xtype: 'textfield', name: 'username', fieldLabel:
-                        gettext('Utente'), allowBlank: false,
-                    },
-                    { xtype: 'textfield', name: 'password', fieldLabel:
-                      gettext('Password'), inputType: 'password',
-                      allowBlank: !user.username },
-                    user.username ? { xtype: 'hidden', name: 'role',
-                                      value: user.role } : {
-                        xtype: 'combo', name: 'role', fieldLabel:
-                        gettext('Ruolo'), store: ['admin', 'viewer'],
-                        value: 'admin', editable: false,
-                    },
-                ],
-            }],
-            buttons: [
-                { text: gettext('Salva'), handler: function() {
-                    var f = win.down('form').getForm();
-                    if (!f.isValid()) { return; }
-                    var v = f.getValues();
-                    var done = function() {
-                        win.close();
-                        if (onDone) { onDone(); }
-                    };
-                    if (user.username) {
-                        PVE.redis.API.put('/auth/users/' +
-                            encodeURIComponent(user.username) + '/password',
-                            { password: v.password }).then(done)
-                            .catch(function(e) {
-                                Ext.Msg.alert(gettext('Errore'), e.message);
-                            });
-                    } else {
-                        PVE.redis.API.post('/auth/users', {
-                            username: v.username,
-                            password: v.password,
-                            role: v.role || 'admin',
-                        }).then(done).catch(function(e) {
-                            Ext.Msg.alert(gettext('Errore'), e.message);
-                        });
-                    }
-                } },
-                { text: gettext('Annulla'), handler: function() { win.close(); } },
-            ],
-        });
-        win.show();
-    },
 });
 
 // ---------------------------------------------------------------------------
@@ -2826,7 +2766,7 @@ Ext.define('PVE.redis.CardProfiles', {
                                     fieldStyle: 'font-family: monospace;' }],
                           buttons: [
                               { text: gettext('Importa'), handler: function() {
-                                  PVE.redis.API.post('/profiles/import',
+                                  PVE.redis.API.post('/profiles-import',
                                       { profile: w.down('#txt').getValue() })
                                       .then(function() {
                                           w.close();
@@ -2959,7 +2899,7 @@ Ext.define('PVE.redis.CardProfiles', {
                     var a = w.down('#a').getValue();
                     var b = w.down('#b').getValue();
                     if (!a || !b) { return; }
-                    PVE.redis.API.q('/profiles/compare?a=' +
+                    PVE.redis.API.q('/profiles-compare?a=' +
                         encodeURIComponent(a) + '&b=' + encodeURIComponent(b))
                         .then(function(d) {
                             if (w.destroyed) { return; }
@@ -3185,7 +3125,7 @@ Ext.define('PVE.redis.CardWorkloads', {
                   } },
                 { text: gettext('Rigenera ACL'), iconCls: 'fa fa-bolt',
                   handler: function() {
-                      PVE.redis.API.post('/workloads/regenerate')
+                      PVE.redis.API.post('/workloads-regenerate')
                           .then(function() { me.reload(); })
                           .catch(function(e) {
                               Ext.Msg.alert(gettext('Errore'), e.message);
@@ -3193,7 +3133,7 @@ Ext.define('PVE.redis.CardWorkloads', {
                   } },
                 { text: gettext('Policy di rete'), iconCls: 'fa fa-shield',
                   handler: function() {
-                      PVE.redis.API.q('/workloads/network-policy')
+                      PVE.redis.API.q('/workloads-network-policy')
                           .then(function(d) {
                               var w = Ext.create('Ext.window.Window', {
                                   title: gettext('Policy di rete'),
@@ -3206,7 +3146,7 @@ Ext.define('PVE.redis.CardWorkloads', {
                                   buttons: [
                                       { text: gettext('Applica'), iconCls: 'fa fa-check',
                                         handler: function() {
-                                            PVE.redis.API.post('/workloads/network-policy/apply')
+                                            PVE.redis.API.post('/workloads-network-policy/apply')
                                                 .then(function(r) {
                                                     r = r || [];
                                                     // fallita la richiesta o
@@ -3437,38 +3377,37 @@ Ext.define('PVE.redis.CardSettings', {
             ],
         });
 
+        // Utenti: sola lettura, presi da PVE. La gestione (creazione,
+        // password, eliminazione) e' nelle API native di Proxmox VE:
+        // questa scheda non mantiene piu' un elenco locale.
         me.usersGrid = Ext.create('Ext.grid.Panel', {
-            title: gettext('Utenti locali'),
+            title: gettext('Utenti PVE'),
             iconCls: 'fa fa-users',
             store: Ext.create('Ext.data.Store', {
-                fields: ['username', 'role', 'created'],
+                fields: ['userid', 'realm', 'enable', 'comment', 'email'],
             }),
             columns: [
-                { text: gettext('Utente'), dataIndex: 'username', width: 180 },
-                { text: gettext('Ruolo'), dataIndex: 'role', width: 120 },
-                { text: gettext('Creato'), dataIndex: 'created', width: 180 },
+                { text: gettext('Utente'), dataIndex: 'userid', flex: 1,
+                  renderer: Ext.String.htmlEncode },
+                { text: gettext('Realm'), dataIndex: 'realm', width: 110 },
+                { text: gettext('Attivo'), dataIndex: 'enable', width: 80,
+                  renderer: function(v) {
+                      return v ? gettext('Si') : gettext('No');
+                  } },
+                { text: gettext('Commento'), dataIndex: 'comment', flex: 1,
+                  renderer: Ext.String.htmlEncode },
             ],
             tbar: [
-                { text: gettext('Aggiungi'), iconCls: 'fa fa-user-plus',
+                { text: gettext('Ricarica'), iconCls: 'fa fa-refresh',
+                  handler: function() { me.loadUsers(); } },
+                { text: gettext('Gestisci in PVE'), iconCls: 'fa fa-external-link',
                   handler: function() {
-                      PVE.redis.UI.localUserEditor(null, me.loadUsers);
-                  } },
-                { text: gettext('Password'), iconCls: 'fa fa-key',
-                  handler: function() {
-                      var r = me.usersGrid.getSelection()[0];
-                      if (r) { PVE.redis.UI.localUserEditor(r.data,
-                                                            me.loadUsers); }
-                  } },
-                { text: gettext('Elimina'), iconCls: 'fa fa-trash-o',
-                  handler: function() {
-                      var r = me.usersGrid.getSelection()[0];
-                      if (!r) { return; }
-                      PVE.redis.API.del('/auth/users/' +
-                          encodeURIComponent(r.get('username')))
-                          .then(function() { me.loadUsers(); })
-                          .catch(function(e) {
-                              Ext.Msg.alert(gettext('Errore'), e.message);
-                          });
+                      // Indirizza alla gestione utenti nativa di PVE.
+                      if (window.PVE && PVE.Utils && PVE.Utils.openInNewWindow) {
+                          window.open('/#datacenter:permissions', '_blank');
+                      } else {
+                          window.location.hash = '#datacenter:permissions';
+                      }
                   } },
             ],
         });
@@ -3589,11 +3528,13 @@ Ext.define('PVE.redis.CardSettings', {
 
     loadUsers: function() {
         var me = this;
+        // Utenti PVE (sola lettura): la scheda mostra gli utenti reali del
+        // nodo. Non esiste alcun archivio locale di credenziali.
         PVE.redis.API.q('/auth/users').then(function(list) {
             if (me.destroyed || !me.usersGrid || me.usersGrid.destroyed) {
                 return;
             }
-            me.usersGrid.getStore().loadData(list);
+            me.usersGrid.getStore().loadData(list || []);
         }).catch(function(e) {
             Ext.Msg.alert(gettext('Errore'), e.message);
         });
