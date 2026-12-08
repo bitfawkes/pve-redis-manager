@@ -14,6 +14,7 @@ package PVE::RedisManager::Secrets;
 #  - nessun'altra informazione viene alterata (i diff restano leggibili).
 
 use strict;
+use utf8;
 use warnings;
 
 my %SECRET_KEYS = map { $_ => 1 } qw(

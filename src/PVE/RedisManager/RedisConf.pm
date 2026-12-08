@@ -10,6 +10,7 @@ package PVE::RedisManager::RedisConf;
 #  - inserimento di nuove direttive senza distruggere le personalizzazioni.
 
 use strict;
+use utf8;
 use warnings;
 
 my $TOKEN_RE = qr/^[a-zA-Z_][a-zA-Z0-9_-]*$/;

@@ -6,6 +6,7 @@ package PVE::RedisManager::Paths;
 # Override possibile con variabile d'ambiente PRM_HOME.
 
 use strict;
+use utf8;
 use warnings;
 
 use Cwd ();

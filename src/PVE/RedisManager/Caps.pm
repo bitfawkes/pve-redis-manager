@@ -9,6 +9,7 @@ package PVE::RedisManager::Caps;
 # (rilevato empiricamente con CONFIG SET dello stesso valore).
 
 use strict;
+use utf8;
 use warnings;
 
 use File::Path qw(make_path);

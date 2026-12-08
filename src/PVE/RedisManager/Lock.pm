@@ -11,6 +11,7 @@ package PVE::RedisManager::Lock;
 #    (es. create_instance -> control).
 
 use strict;
+use utf8;
 use warnings;
 
 use Fcntl qw(:flock O_RDWR O_CREAT F_GETFD F_SETFD FD_CLOEXEC);

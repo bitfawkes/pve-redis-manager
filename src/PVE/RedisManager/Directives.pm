@@ -7,6 +7,7 @@ package PVE::RedisManager::Directives;
 # dinamicamente (vedi Caps.pm) per la versione installata.
 
 use strict;
+use utf8;
 use warnings;
 
 # ---------------------------------------------------------------------------

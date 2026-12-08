@@ -15,6 +15,7 @@ package PVE::RedisManager::Store;
 #  - reload() esplicito per il modello cross-process.
 
 use strict;
+use utf8;
 use warnings;
 
 use Fcntl qw(:flock O_RDWR O_CREAT);
