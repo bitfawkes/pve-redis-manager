@@ -120,15 +120,37 @@ EOT
 }
 
 # 4. residui Python / shell
+#
+# Distinzione importante: il REPOSITORY non deve contenere Python. Il
+# runtime installato puo' ancora essere quello Python finche' il cutover
+# non viene autorizzato: quei file sono elencati ma non sono un errore.
 {
     my @py = glob('*.py');
     push @py, glob('*/*.py'), glob('*/*/*.py'), glob('payload/*/*.py');
     push @py, glob('payload/*/*/*.py');
     my @sh = glob('*.sh');
     push @sh, glob('*/*.sh'), glob('tools/*.sh'), glob('tests/*.sh');
-    my @real = grep { -f $_ } (@py, @sh);
-    if (@real) { fail('residui: ' . join(', ', @real)) }
-    else { ok('nessun file Python o shell') }
+    # Esclude i percorsi di RUNTIME installato (gitignorati): quelli sono
+    # gestiti dal cutover, non dal repository.
+    my @runtime_prefix = qw(prm venv share/patches bin/);
+    my @real = grep {
+        my $f = $_;
+        !grep { index($f, $_) == 0 } @runtime_prefix
+    } grep { -f $_ } (@py, @sh);
+    if (@real) { fail('residui nel repository: ' . join(', ', @real)) }
+    else { ok('nessun file Python o shell nel repository') }
+
+    # Runtime installato: informativo, non bloccante.
+    my @legacy;
+    push @legacy, 'prm/' if -d 'prm';
+    push @legacy, 'venv/' if -d 'venv';
+    push @legacy, 'share/patches/' if -d 'share/patches';
+    push @legacy, 'requirements.txt' if -f 'requirements.txt';
+    if (@legacy) {
+        print '  informativo: runtime Python installato ('
+            . join(', ', @legacy)
+            . ') - sara\' rimosso dal cutover, non dal repository' . "\n";
+    }
 }
 
 # 5. frontend
