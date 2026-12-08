@@ -385,8 +385,13 @@ Ext.define('PVE.redis.SparkChart', {
         el.setStyle('position', 'relative');
         // tooltip flottante (stesso formato di onSeriesTooltipRender di PVE)
         me.tip = document.createElement('div');
+        // Classi ExtJS invece di colori inline: seguono il tema attivo
+        // (chiaro/scuro) come i tooltip nativi, che il vecchio
+        // background:#333 rendeva illeggibile in tema chiaro.
+        // `x-tip` + `x-tip-bd` sono le classi reali del tema ExtJS
+        // (verificate in theme-crisp-all_1.css e theme-proxmox-dark.css).
+        me.tip.className = 'x-tip x-tip-bd x-tip-bd-inner';
         me.tip.style.cssText = 'position:absolute;display:none;z-index:20;' +
-            'background:#333;color:#f2f2f2;border:1px solid #1a1a1a;' +
             'padding:4px 8px;font-size:11px;pointer-events:none;' +
             'white-space:nowrap;border-radius:2px;';
         el.dom.appendChild(me.tip);
@@ -2266,10 +2271,10 @@ Ext.define('PVE.redis.CardDashboard', {
 if (!window._prmSummaryCss) {
     window._prmSummaryCss = true;
     Ext.util.CSS.createStyleSheet(
-        '.prm-ok { color: #6fcf6f; }' +
-        '.prm-warn { color: #ffae0b; }' +
-        '.prm-err { color: #ce3c3c; }' +
-        '.prm-off { color: #bfbfbf; }' +
+        '.prm-ok { color: #21bf4b; }' +
+        '.prm-warn { color: #fc0; }' +
+        '.prm-err { color: #ff6c59; }' +
+        '.prm-off { color: #cfcfcf; }' +
         '.prm-info { color: #3892d4; }' +
         '.pve-redis-menu-icon { background-image: url(data:image/png;base64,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)!important; background-size: 16px 16px !important; background-repeat: no-repeat !important; background-position: center center !important; }', 'prm-summary-css');
 }
