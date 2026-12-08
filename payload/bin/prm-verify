@@ -1,0 +1,188 @@
+#!/usr/bin/perl
+# prm-verify — verifica integrale del repository.
+#
+# Esegue un ciclo COMPLETO e indipendente di controlli. Pensato per essere
+# ripetuto: ogni ciclo ricomincia da zero e non riusa stato precedente.
+#
+# Controlli del ciclo:
+#   1. tutti i moduli Perl compilano
+#   2. la suite di test passa per intero
+#   3. l'API registra il numero atteso di route
+#   4. nessun residuo Python o shell nel repository
+#   5. il frontend e' sintatticamente valido e senza endpoint locali di auth
+#   6. nessuna dipendenza non autorizzata (DBD::SQLite, CPAN)
+#   7. Redis e' attivo e non viene modificato (PID invariato nel ciclo)
+#   8. lo stato del repository e' coerente (nessun file non tracciato)
+#
+# Uso: prm-verify [--cycle N]
+# Uscita: 0 = ciclo superato, 1 = anomalia (con dettaglio).
+
+use strict;
+use warnings;
+
+use FindBin ();
+use File::Basename qw(dirname);
+
+my $BIN  = $FindBin::RealBin;
+my $ROOT = dirname(dirname($BIN));
+chdir $ROOT or die "chdir $ROOT: $!\n";
+
+my @failures;
+
+sub fail { push @failures, $_[0]; print "  FALLITO: $_[0]\n" }
+sub ok   { print "  ok: $_[0]\n" }
+
+sub capture {
+    my (@cmd) = @_;
+    my $pid = open(my $fh, '-|');
+    return (255, '') if !defined $pid;
+    if ($pid == 0) { open(STDERR, '>&', \*STDOUT); exec @cmd; exit 127 }
+    local $/ = undef;
+    my $o = <$fh> // '';
+    close($fh);
+    return (($? >> 8), $o);
+}
+
+sub redis_pid {
+    my @pids;
+    opendir(my $dh, '/proc') or return '';
+    for my $p (grep { /^\d+$/ } readdir($dh)) {
+        next if !open(my $fh, '<:raw', "/proc/$p/cmdline");
+        local $/ = undef;
+        my $raw = <$fh> // '';
+        close($fh);
+        my $c = join(' ', grep { $_ ne '' } split(/\0/, $raw));
+        push @pids, $p if $c =~ m{redis-server\s+(?:\S+:)?\d+};
+    }
+    closedir($dh);
+    return @pids ? $pids[0] : '';
+}
+
+my $cycle = 0;
+for (my $i = 0; $i < @ARGV; $i++) {
+    $cycle = $ARGV[$i + 1] if $ARGV[$i] eq '--cycle';
+}
+
+print "=== CICLO DI VERIFICA" . ($cycle ? " $cycle" : '') . " ===\n";
+my $pid_start = redis_pid();
+
+# 1. compilazione di tutti i moduli
+{
+    my @pm = glob('src/PVE/RedisManager/*.pm');
+    push @pm, glob('src/PVE/RedisManager/Profiles/*.pm');
+    push @pm, 'payload/perl/PVE/Redis.pm';
+    my @bad;
+    for my $m (@pm) {
+        my ($rc, $out) = capture($^X, '-I', 'src', '-I', 'payload/perl', '-c', $m);
+        push @bad, "$m: $out" if $rc != 0;
+    }
+    if (@bad) { fail("compilazione: " . scalar(@bad) . " moduli con errori") }
+    else { ok('compilazione: ' . scalar(@pm) . ' moduli') }
+}
+
+# 2. suite di test
+{
+    my ($rc, $out) = capture('prove', '-I', 'src', 't/');
+    my ($files, $tests) = $out =~ /Files=(\d+), Tests=(\d+)/;
+    if ($rc != 0) { fail("test: la suite non passa") }
+    else { ok("test: $files file, $tests test") }
+}
+
+# 3. route dell'API
+{
+    my $script = <<'EOT';
+use strict; use warnings;
+use lib 'src';
+$ENV{PRM_HOME} = '/tmp/prm-verify-routes';
+require PVE::RedisManager::Paths;
+PVE::RedisManager::Paths::ensure_dirs();
+require PVE::RESTHandler;
+my $n = 0;
+{
+    no warnings 'redefine';
+    my $orig = \&PVE::RESTHandler::register_method;
+    local *PVE::RESTHandler::register_method = sub {
+        $n++; return $orig->(@_);
+    };
+    require './payload/perl/PVE/Redis.pm';
+}
+print "ROUTES=$n\n";
+EOT
+    open(my $tmp, '>', '/tmp/prm-verify-routes.pl') or die $!;
+    print {$tmp} $script;
+    close($tmp);
+    my ($rc, $out) = capture($^X, '/tmp/prm-verify-routes.pl');
+    my ($n) = $out =~ /ROUTES=(\d+)/;
+    if ($rc != 0 || !defined $n) { fail('API: impossibile contare le route') }
+    elsif ($n != 85) { fail("API: $n route (attese 85)") }
+    else { ok('API: 85 route') }
+    unlink('/tmp/prm-verify-routes.pl');
+}
+
+# 4. residui Python / shell
+{
+    my @py = glob('*.py');
+    push @py, glob('*/*.py'), glob('*/*/*.py'), glob('payload/*/*.py');
+    push @py, glob('payload/*/*/*.py');
+    my @sh = glob('*.sh');
+    push @sh, glob('*/*.sh'), glob('tools/*.sh'), glob('tests/*.sh');
+    my @real = grep { -f $_ } (@py, @sh);
+    if (@real) { fail('residui: ' . join(', ', @real)) }
+    else { ok('nessun file Python o shell') }
+}
+
+# 5. frontend
+{
+    my ($rc, $out) = capture('node', '--check', 'payload/gui/pve-redis.js');
+    if ($rc != 0) { fail('frontend: errore di sintassi') }
+    else { ok('frontend: sintassi valida') }
+
+    my $js = do {
+        open(my $fh, '<', 'payload/gui/pve-redis.js') or die $!;
+        local $/ = undef; <$fh>;
+    };
+    if ($js =~ m{/auth/login|localUserEditor}) {
+        fail('frontend: riferimenti all\'autenticazione locale');
+    }
+    else { ok('frontend: nessuna autenticazione locale') }
+}
+
+# 6. dipendenze non autorizzate
+{
+    my ($rc, $out) = capture($^X, '-MDBD::SQLite', '-e', '1');
+    if ($rc == 0) { fail('DBD::SQLite installato (vietato)') }
+    else { ok('DBD::SQLite assente') }
+
+    my @pm = (glob('src/PVE/RedisManager/*.pm'), 'payload/perl/PVE/Redis.pm');
+    my @cpan;
+    for my $m (@pm) {
+        open(my $fh, '<', $m) or next;
+        while (my $l = <$fh>) {
+            if ($l =~ /^\s*use\s+(DBD::|DBI\b)/) { push @cpan, "$m: $l" }
+        }
+        close($fh);
+    }
+    if (@cpan) { fail('dipendenze vietate: ' . join('; ', @cpan)) }
+    else { ok('nessun driver database Perl') }
+}
+
+# 7. Redis invariato
+{
+    my $pid_end = redis_pid();
+    if ($pid_start eq '') { fail('Redis non attivo all\'inizio del ciclo') }
+    elsif ($pid_end ne $pid_start) {
+        fail("Redis cambiato durante il ciclo: $pid_start -> $pid_end");
+    }
+    else { ok("Redis attivo e invariato (PID $pid_end)") }
+}
+
+# 8. stato del repository
+{
+    my ($rc, $out) = capture('git', 'status', '--porcelain');
+    my @lines = grep { /\S/ } split /\n/, $out;
+    if (@lines) { fail('repository sporco: ' . scalar(@lines) . ' file') }
+    else { ok('working tree pulito') }
+}
+
+print "=== ESITO: " . (@failures ? 'ANOMALIA' : 'CICLO SUPERATO') . " ===\n";
+exit(@failures ? 1 : 0);
