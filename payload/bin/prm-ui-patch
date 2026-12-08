@@ -1,0 +1,148 @@
+#!/usr/bin/perl
+# prm-ui-patch — riapplica (idempotente) i componenti UI/API2 di pve-redis
+# dopo gli aggiornamenti di pve-manager. Chiamato dalle unit path
+# pve-redis-ui.path e pve-redis-api2.path.
+#
+# 1. ricopia pve-redis.js in /usr/share/pve-manager/js/
+# 2. ricopia PVE/API2/Redis.pm in /usr/share/perl5/PVE/API2/
+# 3. riapplica le patch a index.html.tpl e API2.pm (verifica ancore:
+#    se mancano NON tocca nulla e segnala incompatibilita')
+# 4. riavvia pveproxy solo se qualcosa e' cambiato
+#
+# Implementazione Perl nativa: sostituisce prm-ui-patch (bash) e i due
+# script di patch Python. Nessuna dipendenza oltre al core.
+
+use strict;
+use warnings;
+
+use FindBin ();
+
+my $BIN = $FindBin::RealBin;
+
+sub info { print "[pve-redis] @_\n"; }
+
+sub slurp {
+    my ($path) = @_;
+    open(my $fh, '<:raw', $path) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return defined $d ? $d : '';
+}
+
+# PRM_HOME: variabile esplicita, altrimenti installazione di default.
+sub prm_home {
+    return $ENV{PRM_HOME} if defined $ENV{PRM_HOME} && $ENV{PRM_HOME} ne '';
+    return '/root/pve-redis-manager' if -d '/root/pve-redis-manager';
+    return '/opt/pve-redis-manager';
+}
+
+my $HOME_DIR = prm_home();
+my $VERSION = do {
+    my $v = slurp("$HOME_DIR/VERSION");
+    if (!defined $v) { 'unknown' }
+    else { $v =~ s/^\s+//; $v =~ s/\s+$//; $v eq '' ? 'unknown' : $v }
+};
+
+my $UI_JS    = "$HOME_DIR/share/pve-redis.js";
+my $PERL_MOD = "$HOME_DIR/share/API2/Redis.pm";
+my $TPL      = '/usr/share/pve-manager/index.html.tpl';
+my $API2PM   = '/usr/share/perl5/PVE/API2.pm';
+my $UIDIR    = "$HOME_DIR/var/pve-ui";
+
+my $changed = 0;
+
+if (!-f $UI_JS) {
+    info("ERRORE: $UI_JS non trovato (reinstallare con install.sh)");
+    exit 1;
+}
+
+# Copia solo se diverso (idempotente).
+sub sync_file {
+    my ($src, $dst, $label) = @_;
+    my $a = slurp($src);
+    my $b = -f $dst ? slurp($dst) : undef;
+    return 0 if defined $a && defined $b && $a eq $b;
+    my $dir = $dst;
+    $dir =~ s{/[^/]+$}{};
+    system('mkdir', '-p', $dir) if !-d $dir;
+    if (!copy_file($src, $dst, 0644)) {
+        info("ERRORE: impossibile copiare in $dst");
+        return 0;
+    }
+    info("$label ricopiato: $dst");
+    return 1;
+}
+
+sub copy_file {
+    my ($src, $dst, $mode) = @_;
+    my $data = slurp($src);
+    return 0 if !defined $data;
+    open(my $fh, '>:raw', $dst) or return 0;
+    print {$fh} $data;
+    close($fh) or return 0;
+    chmod($mode, $dst);
+    return 1;
+}
+
+my $ui_mod = "$BIN/../share/pve-redis.js";
+$changed = 1 if sync_file($UI_JS,
+    '/usr/share/pve-manager/js/pve-redis.js', 'UI');
+$changed = 1 if sync_file($PERL_MOD,
+    '/usr/share/perl5/PVE/API2/Redis.pm', 'modulo API');
+
+system('mkdir', '-p', $UIDIR) if !-d $UIDIR;
+
+# Patch index.html.tpl
+{
+    my $out = run_patch("$BIN/prm-patch-index", $TPL, $VERSION,
+        "$UIDIR/index.html.tpl.orig");
+    if (!defined $out) {
+        info("index.html.tpl: errore di esecuzione");
+        exit 2;
+    }
+    info("index.html.tpl: $out");
+    $changed = 1 if $out =~ /^patched/;
+}
+
+# Patch API2.pm
+{
+    my $out = run_patch("$BIN/prm-patch-api2", $API2PM, "$UIDIR/API2.pm.orig");
+    if (!defined $out) {
+        info("API2.pm: errore di esecuzione");
+        exit 2;
+    }
+    info("API2.pm: $out");
+    $changed = 1 if $out =~ /^patched/;
+}
+
+# Esegue uno script di patch e restituisce la prima riga di stdout,
+# oppure undef se il codice di uscita e' 1 o 2 (incompatibile/errore).
+sub run_patch {
+    my ($script, @args) = @_;
+    my $pid = open(my $fh, '-|');
+    return undef if !defined $pid;
+    if ($pid == 0) {
+        open(STDERR, '>&', \*STDOUT);
+        exec { $^X } $^X, $script, @args;
+        exit 127;
+    }
+    my @lines = <$fh>;
+    close($fh);
+    my $rc = $? >> 8;
+    return undef if $rc != 0;
+    return @lines ? do { my $l = $lines[0]; $l =~ s/\s+$//; $l } : '';
+}
+
+if ($changed) {
+    # pveproxy non supporta il reload: serve il restart.
+    # NOTA: durante il cutover questo va autorizzato esplicitamente.
+    if ($ENV{PRM_NO_PROXY_RESTART}) {
+        info('pveproxy NON riavviato (PRM_NO_PROXY_RESTART=1)');
+    }
+    else {
+        system('systemctl', 'restart', 'pveproxy');
+        info('pveproxy riavviato');
+    }
+}
+exit 0;

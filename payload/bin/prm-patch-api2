@@ -1,0 +1,131 @@
+#!/usr/bin/perl
+# Patch deterministico e idempotente di /usr/share/perl5/PVE/API2.pm.
+#
+# Aggiunge la registrazione dell'API Redis senza MAI rimuovere o riscrivere
+# registrazioni esistenti. Questo e' il punto critico della convivenza con
+# pve-ram-manager: una versione precedente ricostruiva il file troncando
+# tutto cio' che seguiva l'ancora "plugins", cancellando la registrazione di
+# PVE::API2::RAMManager e lasciando un modulo non compilabile.
+#
+# Strategia (solo aggiunte, mai sostituzioni):
+#   1. se manca "use PVE::API2::Redis;", la si inserisce in ordine
+#      alfabetico fra le altre "use PVE::API2::*";
+#   2. se manca il register_method per PVE::API2::Redis, lo si aggiunge
+#      prima della registrazione di PVE::API2::Pool (o in coda se Pool non
+#      esiste).
+#
+# Ogni altro contenuto del file resta intatto. Se le ancore mancano la patch
+# non viene applicata e il processo esce con codice 2.
+#
+# Uso: prm-patch-api2 <API2.pm> [file-backup]
+# Uscita: 0 = ok (anche se gia' presente), 1 = uso errato, 2 = incompatibile.
+
+use strict;
+use warnings;
+
+my $USE_LINE = "use PVE::API2::Redis;\n";
+
+my $REDIS_BLOCK =
+    "__PACKAGE__->register_method({\n"
+  . "    subclass => \"PVE::API2::Redis\",\n"
+  . "    path => 'redis',\n"
+  . "    # l'intera URI residua (anche annidata) va al proxy\n"
+  . "    fragmentDelimiter => '',\n"
+  . "});\n\n";
+
+sub slurp {
+    my ($path) = @_;
+    open(my $fh, '<:raw', $path) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return defined $d ? $d : '';
+}
+
+sub spew {
+    my ($path, $data) = @_;
+    open(my $fh, '>:raw', $path) or return 0;
+    print {$fh} $data;
+    return close($fh) ? 1 : 0;
+}
+
+sub main {
+    my @argv = @_;
+    if (@argv < 1) {
+        print STDERR "uso: prm-patch-api2 <API2.pm> [backup]\n";
+        return 1;
+    }
+    my ($api2, $backup) = @argv;
+
+    my $original = slurp($api2);
+    if (!defined $original) {
+        print STDERR "impossibile leggere $api2\n";
+        return 2;
+    }
+    my $content = $original;
+
+    # 1. riga "use" in ordine alfabetico fra le altre use PVE::API2::*
+    if (index($content, $USE_LINE) < 0) {
+        my @uses;
+        while ($content =~ /^use PVE::API2::[A-Za-z0-9_:]+;\n/mg) {
+            push @uses, { start => $-[0], end => $+[0], text => $& };
+        }
+        if (!@uses) {
+            print STDERR "INCOMPATIBILE: nessuna riga 'use PVE::API2::*' "
+                       . "in API2.pm\n";
+            return 2;
+        }
+        my $pos;
+        for my $u (@uses) {
+            my $name = $u->{text};
+            $name =~ s/^\s+//; $name =~ s/\s+$//; $name =~ s/;$//;
+            $name =~ s/^.*:://;
+            if ($name gt 'Redis') { $pos = $u->{start}; last; }
+        }
+        $pos = $uses[-1]{end} if !defined $pos;
+        $content = substr($content, 0, $pos) . $USE_LINE
+                 . substr($content, $pos);
+    }
+
+    # 2. registrazione del subclass, se manca
+    if (index($content, 'subclass => "PVE::API2::Redis"') < 0) {
+        my $pos;
+        if ($content =~ /__PACKAGE__->register_method\(\{\n[ \t]*subclass => "PVE::API2::Pool",/) {
+            $pos = $-[0];
+        }
+        else {
+            my @regs;
+            while ($content =~ /__PACKAGE__->register_method\(\{[^}]*\}\);\n/g) {
+                push @regs, $+[0];
+            }
+            if (!@regs) {
+                print STDERR "INCOMPATIBILE: nessuna register_method in "
+                           . "API2.pm\n";
+                return 2;
+            }
+            $pos = $regs[-1];
+        }
+        $content = substr($content, 0, $pos) . $REDIS_BLOCK
+                 . substr($content, $pos);
+    }
+
+    if ($content eq $original) {
+        print "already patched\n";
+        return 0;
+    }
+
+    if (defined $backup && $backup ne '' && !-f $backup) {
+        if (spew($backup, $original)) {
+            print "backup originale: $backup\n";
+        }
+    }
+
+    if (!spew($api2, $content)) {
+        print STDERR "impossibile scrivere $api2\n";
+        return 2;
+    }
+    print "patched\n";
+    return 0;
+}
+
+exit main(@ARGV);

@@ -1,0 +1,87 @@
+#!/usr/bin/perl
+# Patch deterministico e idempotente di /usr/share/pve-manager/index.html.tpl.
+#
+# Inserisce il tag <script> di pve-redis.js PRIMA dell'ancora nativa:
+#
+#     <script type="text/javascript">
+#     if (typeof(PVE) === 'undefined') PVE = {};
+#
+# Se l'ancora non esiste la patch NON viene applicata (incompatibilita') e
+# il processo termina con codice 2. Eventuali tag di versioni precedenti
+# vengono rimossi prima dell'inserimento.
+#
+# Uso: prm-patch-index <index.html.tpl> <versione> [file-backup]
+# Uscita: 0 = ok (anche se gia' presente), 1 = uso errato, 2 = incompatibile.
+
+use strict;
+use warnings;
+
+sub slurp {
+    my ($path) = @_;
+    open(my $fh, '<:raw', $path) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return defined $d ? $d : '';
+}
+
+sub spew {
+    my ($path, $data) = @_;
+    open(my $fh, '>:raw', $path) or return 0;
+    print {$fh} $data;
+    return close($fh) ? 1 : 0;
+}
+
+sub main {
+    my @argv = @_;
+    if (@argv < 2) {
+        print STDERR "uso: prm-patch-index <tpl> <versione> [backup]\n";
+        return 1;
+    }
+    my ($tpl, $version, $backup) = @argv;
+
+    my $original = slurp($tpl);
+    if (!defined $original) {
+        print STDERR "impossibile leggere $tpl\n";
+        return 2;
+    }
+
+    my $anchor = "    <script type=\"text/javascript\">\n"
+               . "    if (typeof(PVE) === 'undefined') PVE = {};";
+    my $tag = "    <script type=\"text/javascript\" "
+            . "src=\"/pve2/js/pve-redis.js?ver=$version\"></script>\n";
+
+    if (index($original, $anchor) < 0) {
+        print STDERR "INCOMPATIBILE: ancora non trovata in index.html.tpl\n";
+        return 2;
+    }
+
+    # rimuove eventuali tag di versioni precedenti, poi inserisce quello
+    # attuale (idempotente)
+    my $content = $original;
+    $content =~ s{[ \t]*<script[^>]*pve-redis\.js[^>]*></script>\n}{}g;
+
+    # inserisce il tag subito prima dell'ancora (una sola volta)
+    my $new_content = $content;
+    $new_content =~ s{\Q$anchor\E}{$tag$anchor};
+
+    if ($new_content eq $original) {
+        print "already patched\n";
+        return 0;
+    }
+
+    if (defined $backup && $backup ne '' && !-f $backup) {
+        if (spew($backup, $original)) {
+            print "backup originale: $backup\n";
+        }
+    }
+
+    if (!spew($tpl, $new_content)) {
+        print STDERR "impossibile scrivere $tpl\n";
+        return 2;
+    }
+    print "patched\n";
+    return 0;
+}
+
+exit main(@ARGV);
