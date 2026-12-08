@@ -11,6 +11,7 @@ use strict;
 use utf8;
 use warnings;
 
+use PVE::RedisManager::Exec;
 use File::Path qw(make_path rmtree);
 use File::Temp ();
 use POSIX qw(strftime);
@@ -202,7 +203,9 @@ sub _safe_binary {
     return undef if !defined $pid;
     if (!$pid) {
         open(STDERR, '>&', \*STDOUT);
-        { no warnings 'exec'; exec { $binary } $binary, '--version'; }
+        # pveproxy gira con -T: gli argomenti vanno validati prima di exec.
+        my @safe = PVE::RedisManager::Exec::prepare($binary, '--version');
+        { no warnings 'exec'; exec { $safe[0] } @safe; }
         POSIX::_exit(127);
     }
     local $/ = undef;
@@ -235,8 +238,9 @@ sub _stop_test_daemon {
         if (defined $pid && !$pid) {
             open(STDOUT, '>', '/dev/null');
             open(STDERR, '>', '/dev/null');
+            my @safe = PVE::RedisManager::Exec::prepare('redis-cli', '-p', "$port", 'shutdown', 'nosave');
             { no warnings 'exec';
-              exec { 'redis-cli' } 'redis-cli', '-p', "$port", 'shutdown', 'nosave'; }
+              exec { $safe[0] } @safe; }
             POSIX::_exit(127);
         }
         waitpid($pid, 0) if defined $pid;
@@ -293,7 +297,8 @@ sub boot_test_conf {
         if (!$pid) {
             open(STDOUT, '>', "$workdir/boot.out");
             open(STDERR, '>&', \*STDOUT);
-            { no warnings 'exec'; exec { $binary } @cmd; }
+            my @safe = PVE::RedisManager::Exec::prepare(@cmd);
+            { no warnings 'exec'; exec { $safe[0] } @safe; }
             POSIX::_exit(127);
         }
         waitpid($pid, 0);
@@ -368,8 +373,9 @@ sub _redis_cli {
     return undef if !defined $pid;
     if (!$pid) {
         open(STDERR, '>', '/dev/null');
+        my @safe = PVE::RedisManager::Exec::prepare('redis-cli', '-p', "$port", @args);
         { no warnings 'exec';
-          exec { 'redis-cli' } 'redis-cli', '-p', "$port", @args; }
+          exec { $safe[0] } @safe; }
         POSIX::_exit(127);
     }
     local $/ = undef;

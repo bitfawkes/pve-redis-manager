@@ -69,7 +69,10 @@ sub _read_json_file {
     return ($data, undef);
 }
 
-# Scrittura atomica: tmp nello stesso filesystem, flush, fsync, rename, 0600.
+# Scrittura atomica: tmp nello stesso filesystem, flush, fsync, rename.
+# Permessi 0660 e gruppo www-data: lo store contiene gli hash delle ACL, quindi
+# resta chiuso agli altri utenti, ma deve essere leggibile e scrivibile sia da
+# root (manutenzione) sia da www-data (API in-process dentro pveproxy).
 sub _atomic_write {
     my ($path, $data) = @_;
     my $tmp = "$path.tmp";
@@ -80,7 +83,7 @@ sub _atomic_write {
     eval { $fh->sync() } if $fh->can('sync');
     close($fh) or die "chiusura $tmp fallita: $!\n";
     rename($tmp, $path) or die "rename $tmp -> $path fallito: $!\n";
-    chmod(0600, $path);
+    chmod(0660, $path);
     return 1;
 }
 
@@ -89,9 +92,11 @@ sub _locked {
     my ($path, $code) = @_;
     PVE::RedisManager::Paths::ensure_dirs();
     my $lock_path = "$path.lock";
-    sysopen(my $lf, $lock_path, O_RDWR | O_CREAT, 0600)
+    # 0660 + gruppo www-data: il lock deve essere apribile sia da root
+    # (manutenzione) sia da www-data (API eseguita dentro pveproxy).
+    sysopen(my $lf, $lock_path, O_RDWR | O_CREAT, 0660)
         or die "impossibile aprire $lock_path: $!\n";
-    chmod(0600, $lock_path);
+    chmod(0660, $lock_path);
     flock($lf, LOCK_EX);
     my @ret;
     my $ok = eval {
@@ -208,7 +213,7 @@ sub save {
                 eval { $dst->sync() };
                 close($dst);
             }
-            chmod(0600, $bak);
+            chmod(0660, $bak);
             1;
         };
         1;

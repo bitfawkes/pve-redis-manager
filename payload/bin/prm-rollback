@@ -1,0 +1,207 @@
+#!/usr/bin/perl
+# prm-rollback — ripristino completo allo stato pre-cutover.
+#
+# A differenza di `prm-cutover --rollback`, che ripristina solo i file,
+# questo strumento ricostruisce ANCHE il servizio Python: unit systemd,
+# file PVE (API2, patch, UI) e store. E' il rollback usato se il nuovo
+# backend Perl non risultasse funzionante.
+#
+# Lo snapshot e' creato da `prm-snapshot` in var/pre-cutover-backup/<ts>/.
+#
+# Uso:
+#   prm-rollback --list                  elenca gli snapshot
+#   prm-rollback --check <dir>           verifica i checksum dello snapshot
+#   prm-rollback --restore <dir>         ripristina (MUTATIVO)
+#
+# Il ripristino NON tocca Redis: ne' il servizio, ne' la configurazione,
+# ne' i dati. Se Redis fosse coinvolto, lo strumento si ferma.
+#
+# Dopo il ripristino e' necessario riavviare pveproxy (lo fa il comando,
+# salvo PRM_NO_PROXY_RESTART=1).
+
+use strict;
+use warnings;
+
+use File::Path qw(make_path);
+use File::Basename qw(dirname);
+use File::Copy qw(copy);
+
+my $BACKUP_ROOT = '/root/pve-redis-manager/var/pre-cutover-backup';
+my $NO_PROXY = $ENV{PRM_NO_PROXY_RESTART} ? 1 : 0;
+
+sub info { print "[rollback] @_\n"; }
+sub err  { print STDERR "[rollback] ERRORE: @_\n"; }
+
+sub slurp {
+    my ($p) = @_;
+    open(my $fh, '<:raw', $p) or return undef;
+    local $/ = undef;
+    my $d = <$fh>;
+    close($fh);
+    return $d;
+}
+
+sub list_snapshots {
+    return () if !-d $BACKUP_ROOT;
+    opendir(my $dh, $BACKUP_ROOT) or return ();
+    my @d = sort grep { $_ ne '.' && $_ ne '..' && -d "$BACKUP_ROOT/$_" }
+        readdir($dh);
+    closedir($dh);
+    return @d;
+}
+
+# Verifica i checksum dello snapshot: rifiuta uno snapshot incompleto.
+sub check_snapshot {
+    my ($dir) = @_;
+    my $manifest = "$dir/MANIFEST.sha256";
+    if (!-f $manifest) { err("manifest assente in $dir"); return 0 }
+
+    my $txt = slurp($manifest) // '';
+    my ($ok, $bad) = (0, 0);
+    for my $line (split /\n/, $txt) {
+        next if $line !~ /^([0-9a-f]{64})\s+\*?(.+)$/;
+        my ($sum, $rel) = ($1, $2);
+        my $path = $rel;
+        $path = "$dir/$rel" if $rel !~ m{^/};
+        if (!-f $path) { err("mancante: $rel"); $bad++; next }
+        my $actual = do {
+            open(my $fh, '<:raw', $path) or next;
+            require Digest::SHA;
+            my $s = Digest::SHA->new(256);
+            $s->addfile($fh);
+            close($fh);
+            $s->hexdigest();
+        };
+        if (!defined $actual || $actual ne $sum) {
+            err("checksum errato: $rel");
+            $bad++;
+        }
+        else { $ok++ }
+    }
+    info("snapshot verificato: $ok file ok, $bad errati");
+    return $bad == 0 ? 1 : 0;
+}
+
+sub restore {
+    my ($dir) = @_;
+    if (!-d $dir) { err("snapshot inesistente: $dir"); return 0 }
+    if (!check_snapshot($dir)) {
+        err('snapshot non integro: ripristino rifiutato');
+        return 0;
+    }
+
+    # 1. ferma il servizio attuale prima di sostituire l'unit
+    info('arresto del servizio attuale');
+    system('systemctl', 'stop', 'pve-redis-manager.service');
+
+    # 2. unit systemd Python
+    my @units = glob("$dir/systemd/*");
+    for my $u (@units) {
+        my $dst = '/etc/systemd/system/' . do { my $b = $u; $b =~ s{.*/}{}; $b };
+        if (copy($u, $dst)) {
+            chmod(0644, $dst);
+            info("unit ripristinata: $dst");
+        }
+        else { err("ripristino di $dst fallito"); return 0 }
+    }
+    system('systemctl', 'daemon-reload');
+
+    # 3. file PVE (API2, patch, UI)
+    my %pve_map = (
+        'Redis.pm'        => '/usr/share/perl5/PVE/API2/Redis.pm',
+        'API2.pm'         => '/usr/share/perl5/PVE/API2.pm',
+        'pve-redis.js'    => '/usr/share/pve-manager/js/pve-redis.js',
+        'index.html.tpl'  => '/usr/share/pve-manager/index.html.tpl',
+    );
+    for my $name (sort keys %pve_map) {
+        my $src = "$dir/pve/$name";
+        next if !-f $src;
+        if (copy($src, $pve_map{$name})) {
+            info("ripristinato: $pve_map{$name}");
+        }
+        else { err("ripristino di $pve_map{$name} fallito"); return 0 }
+    }
+
+    # 4. store (solo se presente: e' lo stato del manager, non di Redis)
+    if (-f "$dir/stores/store.json") {
+        my $dst = '/root/pve-redis-manager/var/store.json';
+        my $bak = "$dst.pre-rollback";
+        copy($dst, $bak) if -f $dst;
+        if (copy("$dir/stores/store.json", $dst)) {
+            info("store ripristinato (copia del precedente: $bak)");
+        }
+        else { err('ripristino dello store fallito'); return 0 }
+    }
+
+    # 5. riavvio del servizio Python ripristinato
+    system('systemctl', 'enable', 'pve-redis-manager.service');
+    system('systemctl', 'start', 'pve-redis-manager.service');
+    sleep(2);
+    my $active = do {
+        my $out = qx{systemctl is-active pve-redis-manager.service 2>/dev/null};
+        $out =~ s/\s+$//;
+        $out;
+    };
+    if ($active eq 'active') {
+        info('servizio Python ripristinato e attivo');
+    }
+    else {
+        err("il servizio Python NON e' attivo ($active): verificare i log");
+    }
+
+    # 6. pveproxy per ricaricare la vecchia API2
+    if ($NO_PROXY) {
+        info('pveproxy NON riavviato (PRM_NO_PROXY_RESTART=1)');
+    }
+    else {
+        system('systemctl', 'restart', 'pveproxy');
+        info('pveproxy riavviato');
+    }
+
+    info('Redis NON e\' stato toccato');
+    return $active eq 'active' ? 1 : 0;
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+my $mode = '';
+my $target = '';
+for my $i (0 .. $#ARGV) {
+    my $a = $ARGV[$i];
+    if ($a eq '--list' || $a eq '--check' || $a eq '--restore') {
+        $mode = $a;
+        $target = $ARGV[$i + 1] // '';
+        $target = '' if defined $target && $target =~ /^--/;
+    }
+}
+
+if ($mode eq '--list' || $mode eq '') {
+    my @s = list_snapshots();
+    if (!@s) { info('nessuno snapshot disponibile'); exit 0 }
+    info('snapshot disponibili:');
+    for my $s (@s) {
+        my $n = scalar(() = glob("$BACKUP_ROOT/$s/*"));
+        print "  $BACKUP_ROOT/$s  ($n elementi)\n";
+    }
+    exit 0;
+}
+
+if ($mode eq '--check') {
+    if ($target eq '') { err('specificare la directory dello snapshot'); exit 1 }
+    exit(check_snapshot($target) ? 0 : 1);
+}
+
+if ($mode eq '--restore') {
+    if ($target eq '') {
+        my @s = list_snapshots();
+        if (!@s) { err('nessuno snapshot disponibile'); exit 1 }
+        $target = "$BACKUP_ROOT/" . $s[-1];
+        info("nessuno snapshot specificato: uso il piu' recente ($target)");
+    }
+    exit(restore($target) ? 0 : 1);
+}
+
+err("opzione non riconosciuta: $mode");
+exit 1;

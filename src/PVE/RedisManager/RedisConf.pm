@@ -244,6 +244,17 @@ sub names {
     return [ sort keys %{ $self->{_index} } ];
 }
 
+# Accessor pubblici sulle entry. Redis.pm, Diff.pm e Backup.pm li usano per
+# scorrere il file di configurazione riga per riga; senza di essi si otteneva
+#   Can't locate object method "entries" via package "PVE::RedisManager::RedisConf"
+# e la scheda Configurazione restava vuota (HTTP 400).
+sub entries {
+    my ($self) = @_;
+    return $self->{entries} // [];
+}
+
+sub path { return $_[0]->{path} }
+
 sub has {
     my ($self, $name) = @_;
     my $v = $self->get($name);

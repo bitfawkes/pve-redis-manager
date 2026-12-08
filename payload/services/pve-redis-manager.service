@@ -13,7 +13,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=@@PRM_HOME@@
-Environment=PRM_HOME=@@PRM_HOME@@
+# PRM_HOME e' la directory DATI (var/, etc/). Deve essere accessibile anche a
+# www-data, perche' pveproxy esegue l'API Redis in-process in quel contesto:
+# per questo sta in /var/lib e non nella home dell'utente, che e' 0700.
+# Il codice (bin/, src/, share/) resta in @@PRM_HOME_CODE@@.
+Environment=PRM_HOME=@@PRM_DATA_HOME@@
+Environment=PRM_DATA_HOME=@@PRM_DATA_HOME@@
 ExecStart=@@PRM_HOME@@/bin/prm-maintenance
 Restart=on-failure
 RestartSec=10

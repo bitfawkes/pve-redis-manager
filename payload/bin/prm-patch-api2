@@ -29,8 +29,6 @@ my $REDIS_BLOCK =
     "__PACKAGE__->register_method({\n"
   . "    subclass => \"PVE::API2::Redis\",\n"
   . "    path => 'redis',\n"
-  . "    # l'intera URI residua (anche annidata) va al proxy\n"
-  . "    fragmentDelimiter => '',\n"
   . "});\n\n";
 
 sub slurp {

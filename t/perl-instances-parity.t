@@ -329,10 +329,18 @@ is(PVE::RedisManager::Instances::is_private_ip(''), 0,
 # padre resta in attesa di EOF. Qui il test FALLISCE (per timeout) se il
 # deadlock viene reintrodotto.
 {
+    # NOTA IMPORTANTE
+    # _capture NON usa mai una shell e ogni argomento viene validato da
+    # PVE::RedisManager::Exec per essere eseguibile anche sotto il taint mode
+    # di pveproxy. In particolare una shell con -c viene SEMPRE rifiutata:
+    # accettarla renderebbe di nuovo eseguibile "echo a; rm -rf /".
+    # Per generare output voluminoso si invoca quindi perl con -e e un
+    # programma che non contiene metacaratteri di shell.
+    my $big_err = 'for my $i (1..20000) { print STDERR "riga errore " '
+                . '. $i . " con riempimento\n" } print "fine\n"';
     my $t0 = Time::HiRes::time();
     my ($rc, $out, $err) = PVE::RedisManager::Instances::_capture(
-        'bash', '-c',
-        'for i in $(seq 1 20000); do echo "riga di errore $i con riempimento" >&2; done; echo fine');
+        $^X, '-e', $big_err);
     my $dt = Time::HiRes::time() - $t0;
     is($rc, 0, '_capture: stderr abbondante termina con rc=0');
     is($out, "fine\n", '_capture: stdout corretto con stderr abbondante');
@@ -340,19 +348,22 @@ is(PVE::RedisManager::Instances::is_private_ip(''), 0,
            '_capture: stderr abbondante catturato per intero');
     cmp_ok($dt, '<', 15, '_capture: nessun deadlock (tempo contenuto)');
 
+    my $big_out = 'for my $i (1..20000) { print "riga stdout " '
+                . '. $i . " riempimento\n" } print STDERR "err\n"';
     my ($rc2, $out2, $err2) = PVE::RedisManager::Instances::_capture(
-        'bash', '-c',
-        'for i in $(seq 1 20000); do echo "riga stdout $i con riempimento"; done; echo err >&2');
+        $^X, '-e', $big_out);
     ok($rc2 == 0, '_capture: stdout abbondante termina con rc=0');
-    cmp_ok(length($out2), '>', 600_000, '_capture: stdout abbondante catturato');
+    # 20.000 righe x ~29 byte = ~589 KB: ben oltre il buffer di pipe (64 KiB),
+    # che e' cio' che il test deve verificare (nessun troncamento, no deadlock).
+    cmp_ok(length($out2), '>', 500_000, '_capture: stdout abbondante catturato');
     is($err2, "err\n", '_capture: stderr corretto con stdout abbondante');
 
     $out2 = $err2 = undef;
-    my ($rc3) = PVE::RedisManager::Instances::_capture('bash', '-c', 'exit 42');
+    my ($rc3) = PVE::RedisManager::Instances::_capture($^X, '-e', 'exit 42');
     is($rc3, 42, '_capture: exit code propagato');
 
     my ($rc4, undef, $err4) = PVE::RedisManager::Instances::_capture(
-        'bash', '-c', 'kill -TERM $$');
+        $^X, '-e', 'kill "TERM", $$');
     is($rc4, 128 + 15, '_capture: morte per segnale segnalata come 128+sig');
     like($err4, qr/segnale 15/, '_capture: messaggio del segnale');
 

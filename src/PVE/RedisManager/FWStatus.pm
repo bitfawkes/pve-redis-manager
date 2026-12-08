@@ -113,8 +113,16 @@ sub service_state {
 sub journal_errors {
     my ($unit, $minutes) = @_;
     $minutes = 15 if !defined $minutes;
+    # Formato ISO invece di "15 min ago": quest'ultimo contiene SPAZI che la
+    # validazione degli argomenti (PVE::RedisManager::Exec) rifiuta, perche'
+    # l'API gira sotto il taint mode di pveproxy. journalctl accetta sia
+    # "YYYY-MM-DD HH:MM:SS" sia il formato ISO con la 'T', che e' privo di
+    # spazi: si usa quello.
+    require POSIX;
+    my $since = POSIX::strftime('%Y-%m-%dT%H:%M:%S',
+                                localtime(time() - int($minutes) * 60));
     my ($rc, $out) = _run(
-        [ 'journalctl', '-u', $unit, '--since', int($minutes) . ' min ago',
+        [ 'journalctl', '-u', $unit, '--since', $since,
           '--no-pager', '-o', 'cat' ], 15);
 
     my @hits;

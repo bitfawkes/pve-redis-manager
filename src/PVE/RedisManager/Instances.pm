@@ -19,6 +19,7 @@ package PVE::RedisManager::Instances;
 
 use strict;
 use warnings;
+use PVE::RedisManager::Exec;
 use POSIX ();
 use Time::HiRes ();
 use File::Path ();
@@ -283,8 +284,12 @@ sub _capture {
             if (defined $env->{$k}) { $ENV{$k} = $env->{$k} }
             else                    { delete $ENV{$k} }
         }
+        # pveproxy gira con -T: senza untaint l'exec viene rifiutato.
+        # Il figlio riceve un PATH sicuro, altrimenti exec muore comunque.
+        $ENV{PATH} = PVE::RedisManager::Exec::safe_path($ENV{PATH});
+        my @safe = PVE::RedisManager::Exec::prepare($cmd, @args);
         { no warnings 'exec';
-          exec { $cmd } ($cmd, @args); }
+          exec { $safe[0] } @safe; }
         POSIX::_exit(127);
     }
 
@@ -354,8 +359,15 @@ sub _capture {
 
 sub _which {
     my ($name) = @_;
-    for my $dir (split(/:/, $ENV{PATH} // '')) {
-        next if $dir eq '';
+    return undef if !defined $name || $name =~ m{[^A-Za-z0-9_.+-]};
+    # pveproxy gira con -T: $ENV{PATH} e' contaminato e non puo' essere usato
+    # per costruire percorsi. Cerchiamo nei percorsi standard, gia' sicuri.
+    my @dirs = grep { m{\A/} && -d } split(/:/, PVE::RedisManager::Exec::safe_path($ENV{PATH}));
+    push @dirs, qw(/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin);
+    my %seen;
+    for my $dir (@dirs) {
+        next if $seen{$dir}++;
+        next if $dir !~ m{\A/[A-Za-z0-9_.\-/]*\z};
         my $p = "$dir/$name";
         return $p if -f $p && -x _;
     }

@@ -1,0 +1,97 @@
+#!/usr/bin/perl
+# prm-snapshot — copia di sicurezza verificabile prima del cutover.
+#
+# Raccoglie tutto cio' che il cutover modifica, con manifest e checksum:
+#   - unit systemd di pve-redis
+#   - file PVE: API2/Redis.pm, API2.pm, pve-redis.js, index.html.tpl
+#   - store del manager e database metriche
+#   - riferimento alla posizione del backend Python (non spostato)
+#
+# Uso: prm-snapshot [--dir <percorso>]
+# Uscita: 0 = ok, 1 = errore. Stampa il percorso dello snapshot.
+
+use strict;
+use warnings;
+
+use File::Path qw(make_path);
+use File::Copy qw(copy);
+use POSIX ();
+use Digest::SHA ();
+
+my $HOME_DIR = $ENV{PRM_HOME};
+if (!defined $HOME_DIR || $HOME_DIR eq '') {
+    $HOME_DIR = -d '/root/pve-redis-manager'
+        ? '/root/pve-redis-manager' : '/opt/pve-redis-manager';
+}
+
+my $dir;
+for my $i (0 .. $#ARGV) {
+    $dir = $ARGV[$i + 1] if $ARGV[$i] eq '--dir' && $i < $#ARGV;
+}
+if (!defined $dir) {
+    my $ts = POSIX::strftime('%Y%m%d-%H%M%S', localtime());
+    $dir = "$HOME_DIR/var/pre-cutover-backup/$ts";
+}
+
+sub info { print "[snapshot] @_\n"; }
+sub err  { print STDERR "[snapshot] ERRORE: @_\n"; }
+
+for my $sub (qw(systemd pve stores)) {
+    make_path("$dir/$sub", { mode => 0700, error => \my $e });
+    if ($e && @$e) { err("impossibile creare $dir/$sub"); exit 1 }
+}
+
+my @copied;
+
+sub add {
+    my ($src, $sub) = @_;
+    return 0 if !-e $src;
+    my $base = $src;
+    $base =~ s{.*/}{};
+    my $dst = "$dir/$sub/$base";
+    if (!copy($src, $dst)) { err("copia di $src fallita"); return 0 }
+    push @copied, "$sub/$base";
+    return 1;
+}
+
+# unit systemd
+for my $u (glob('/etc/systemd/system/pve-redis-*.service'),
+           glob('/etc/systemd/system/pve-redis-*.path')) {
+    add($u, 'systemd');
+}
+
+# file PVE
+add('/usr/share/perl5/PVE/API2/Redis.pm',   'pve');
+add('/usr/share/perl5/PVE/API2.pm',         'pve');
+add('/usr/share/pve-manager/js/pve-redis.js', 'pve');
+add('/usr/share/pve-manager/index.html.tpl',  'pve');
+
+# store e metriche
+add("$HOME_DIR/var/store.json",  'stores');
+add("$HOME_DIR/var/metrics.db",  'stores');
+
+# riferimento al backend Python (che resta al suo posto fino all'ok)
+if (open(my $fh, '>', "$dir/PYTHON_HOME.txt")) {
+    print {$fh} "$HOME_DIR\n";
+    close($fh);
+    push @copied, 'PYTHON_HOME.txt';
+}
+
+# manifest con checksum
+open(my $mf, '>', "$dir/MANIFEST.sha256") or do {
+    err('impossibile scrivere il manifest'); exit 1;
+};
+for my $rel (sort @copied) {
+    my $p = "$dir/$rel";
+    next if !-f $p;
+    open(my $fh, '<:raw', $p) or next;
+    my $sha = Digest::SHA->new(256);
+    $sha->addfile($fh);
+    close($fh);
+    print {$mf} $sha->hexdigest() . "  $rel\n";
+}
+close($mf);
+
+info('snapshot creato: ' . scalar(keys %{{ map { $_ => 1 } @copied }}) . ' file');
+info("percorso: $dir");
+exit 0;

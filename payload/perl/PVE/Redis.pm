@@ -23,6 +23,16 @@ use PVE::RESTEnvironment;
 use PVE::RPCEnvironment;
 use PVE::Exception;
 
+# I moduli PVE::RedisManager::* sono INSTALLATI in /usr/share/perl5/PVE/
+# RedisManager, che fa gia' parte dell'@INC standard di Perl. Non serve
+# (e non va fatto) modificare @INC qui: pveproxy gira con -T e i suoi
+# worker girano come www-data, che non puo' attraversare /root. Aggiungere
+# quella directory a @INC faceva fallire la ricerca di QUALSIASI modulo
+# (es. AnyEvent::Log) con "Permission denied", mandando in crash-loop
+# pveproxy e rendendo irraggiungibile l'intera WebGUI.
+#
+# L'installazione copia i moduli con prm-install (vedi payload/bin/prm-install).
+
 use PVE::RedisManager::Paths;
 use PVE::RedisManager::Store;
 use PVE::RedisManager::Acl;
@@ -150,7 +160,12 @@ sub _pve_version {
         return undef if !defined $pid;
         if ($pid == 0) {
             open(STDERR, '>', '/dev/null');
-            exec('pvesh', 'get', '/version', '--output-format', 'json');
+            # exec non ritorna: silenzia il warning "Statement unlikely
+            # to be reached", che sporcherebbe l'output dei comandi.
+            {
+                no warnings 'exec';
+                exec('pvesh', 'get', '/version', '--output-format', 'json');
+            }
             POSIX::_exit(127);
         }
         local $/ = undef;

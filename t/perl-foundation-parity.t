@@ -12,14 +12,14 @@ use PVE::RedisManager::Secrets;
 # paths: costanti
 # ---------------------------------------------------------------------------
 my %expect = (
-    var_dir      => '/root/pve-redis-manager/var',
-    etc_dir      => '/root/pve-redis-manager/etc',
-    store_file   => '/root/pve-redis-manager/var/store.json',
-    secret_key   => '/root/pve-redis-manager/etc/secret.key',
-    caps_dir     => '/root/pve-redis-manager/var/caps',
-    history_dir  => '/root/pve-redis-manager/var/history',
-    tmp_dir      => '/root/pve-redis-manager/var/tmp',
-    log_dir      => '/root/pve-redis-manager/var/log',
+    var_dir      => '/var/lib/pve-redis-manager/var',
+    etc_dir      => '/var/lib/pve-redis-manager/etc',
+    store_file   => '/var/lib/pve-redis-manager/var/store.json',
+    secret_key   => '/var/lib/pve-redis-manager/etc/secret.key',
+    caps_dir     => '/var/lib/pve-redis-manager/var/caps',
+    history_dir  => '/var/lib/pve-redis-manager/var/history',
+    tmp_dir      => '/var/lib/pve-redis-manager/var/tmp',
+    log_dir      => '/var/lib/pve-redis-manager/var/log',
     sys_conf_dir => '/etc/pve-redis',
     sys_data_dir => '/var/lib/pve-redis',
     sys_log_dir  => '/var/log/pve-redis',
@@ -33,8 +33,8 @@ my %expect = (
     proxy_secret_file => '/etc/pve-redis/proxy.secret',
     default_redis_port_base => 6379,
     default_redis_bind => '127.0.0.1',
-    backup_dir   => '/root/pve-redis-manager/var/backups',
-    last_backup_file => '/root/pve-redis-manager/var/LAST_BACKUP',
+    backup_dir   => '/var/lib/pve-redis-manager/var/backups',
+    last_backup_file => '/var/lib/pve-redis-manager/var/LAST_BACKUP',
     backup_timer_prefix => 'pveredis-backup-',
 );
 

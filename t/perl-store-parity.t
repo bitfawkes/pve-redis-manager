@@ -27,7 +27,9 @@ my $store_path = "$dir/var/store.json";
 my $st = PVE::RedisManager::Store->new($store_path);
 ok(-f $store_path, 'store.json creato');
 my $mode = (stat($store_path))[2] & 07777;
-is(sprintf('%04o', $mode), '0600', 'permessi 0600');
+# 0660: root (manutenzione) e www-data (API in pveproxy) devono poter
+# leggere e scrivere lo store; gli altri utenti restano esclusi.
+is(sprintf('%04o', $mode), '0660', 'permessi 0660 (root+www-data)');
 
 my $perl_content = do { local (@ARGV, $/) = ($store_path); <> };
 my $py_content = `./venv/bin/python -c "

@@ -17,6 +17,7 @@ package PVE::RedisManager::Backup;
 
 use strict;
 use warnings;
+use PVE::RedisManager::Exec;
 use File::Path qw(make_path remove_tree);
 use File::Basename qw(basename dirname);
 use File::Copy qw(copy);
@@ -154,7 +155,14 @@ sub _run {
         else {
             open(STDIN, '<', '/dev/null') or POSIX::_exit(127);
         }
-        exec { $cmd->[0] } @$cmd;
+        # exec non ritorna mai: il warning "Statement unlikely to be
+        # reached" e' falso e sporcherebbe lo STDERR (visibile nei log di
+        # pveproxy e nei comandi che leggono l'output).
+        {
+            my @safe = PVE::RedisManager::Exec::prepare(@$cmd);
+            no warnings 'exec';
+            exec { $safe[0] } @safe;
+        }
         POSIX::_exit(127);
     }
 

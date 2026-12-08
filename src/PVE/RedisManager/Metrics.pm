@@ -24,6 +24,7 @@ package PVE::RedisManager::Metrics;
 
 use strict;
 use warnings;
+use PVE::RedisManager::Exec;
 use JSON::PP ();
 use Time::HiRes ();
 
@@ -147,8 +148,9 @@ sub _run_stdin {
         # Chiude gli originali, lasciando aperti solo le copie 0,1,2.
         close $r_in;  close $r_out;  close $r_err;
         close $w_in;  close $w_out;  close $w_err;
+        my @safe = PVE::RedisManager::Exec::prepare($bin, @args);
         { no warnings 'exec';
-          exec { $bin } ($bin, @args); }
+          exec { $safe[0] } @safe; }
         POSIX::_exit(127);
     }
 
@@ -365,8 +367,12 @@ sub collect {
         next if !$st || ($st->{active} // '') ne 'active';
 
         my $info = eval { redis_info($store, $name) };
-        my $sc   = eval { systemd_cpu($store, $name) };
-        my ($cpu, $mem_sys) = $sc ? @$sc : (undef, undef);
+        # systemd_cpu restituisce una LISTA (cpu, memoria). Assegnandola a uno
+        # scalare si otteneva solo l'ultimo elemento, e il successivo @$sc
+        # moriva con: Can't use string ("83918848") as an ARRAY ref.
+        # La lista va catturata direttamente in un list context.
+        my ($cpu, $mem_sys) = eval { systemd_cpu($store, $name) };
+        ($cpu, $mem_sys) = (undef, undef) if $@;
         next if !defined $info && !defined $cpu;
         $info //= {};
 

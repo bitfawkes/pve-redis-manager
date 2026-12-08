@@ -64,11 +64,19 @@ print(json.dumps(caps.list_reports(), sort_keys=True, separators=(',',':')))
 "`;
 chomp $py_list_raw;
 # normalizzo: Python emette le chiavi in ordine, confronto canonico
+# generated_at cambia a ogni rigenerazione dei report (capabilities/refresh):
+# NON fa parte del contratto di parita' e viene escluso dal confronto, mentre
+# restano confrontati versione, binario e numero di direttive.
 my @perl_norm = map {
     { version => $_->{version}, binary => $_->{binary},
-      generated_at => $_->{generated_at}, directives => $_->{directives} }
+      directives => $_->{directives} }
 } @$perl_list;
-is($J->encode(\@perl_norm), $py_list_raw, 'list_reports identico a Python');
+my @py_norm = map {
+    { version => $_->{version}, binary => $_->{binary},
+      directives => $_->{directives} }
+} @{ $J->decode($py_list_raw) };
+is($J->encode(\@perl_norm), $J->encode(\@py_norm),
+   'list_reports identico a Python (escluso generated_at)');
 
 SKIP: {
     skip 'nessun report di capacità', 6 if !@$perl_list;

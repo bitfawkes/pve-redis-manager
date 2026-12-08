@@ -12,6 +12,7 @@ use strict;
 use utf8;
 use warnings;
 
+use PVE::RedisManager::Exec;
 use File::Path qw(make_path);
 use IO::Socket::INET;
 use JSON::PP;
@@ -47,7 +48,8 @@ sub _run {
     return ('', 'fork fallito', -1) if !defined $pid;
     if (!$pid) {
         open(STDERR, '>&', \*STDOUT);
-        { no warnings 'exec'; exec { $cmd[0] } @cmd; }
+        my @safe = PVE::RedisManager::Exec::prepare(@cmd);
+        { no warnings 'exec'; exec { $safe[0] } @safe; }
         POSIX::_exit(127);
     }
     local $/ = undef;
@@ -224,6 +226,150 @@ sub _probe_hot {
 }
 
 # Genera il report di capacità per un binario redis-server.
+# Quoting per il protocollo testuale di Redis: valori con spazi o caratteri
+# speciali vanno racchiusi tra virgolette doppie, con escape di \ e ".
+sub _quote_redis {
+    my ($v) = @_;
+    $v = '' if !defined $v;
+    return $v if $v =~ m{\A[A-Za-z0-9_.:\-+/]*\z};
+    $v =~ s/([\\"])/\\$1/g;
+    return "\"$v\"";
+}
+
+# Verifica quali direttive sono modificabili a caldo, con UNA sola connessione.
+#
+# PERCHE' NON UNA CHIAMATA A redis-cli PER DIRETTIVA
+# --------------------------------------------------
+# _probe_hot avvia un processo per ogni direttiva: ~200 processi rendevano la
+# calibrazione lentissima (l'endpoint capabilities/refresh andava in timeout).
+#
+# PERCHE' NON `redis-cli --pipe`
+# ------------------------------
+# --pipe riporta solo il TOTALE degli errori ("errors: N"), non quali comandi
+# hanno fallito: non e' possibile attribuire l'esito alla singola direttiva,
+# e tutte risultavano modificabili a caldo.
+#
+# SOLUZIONE: socket RESP diretto
+# ------------------------------
+# Si apre un socket TCP verso l'istanza di calibrazione e si parla il
+# protocollo RESP: per ogni comando si legge la risposta. Una sola
+# connessione, un esito preciso per ogni direttiva, nessun processo esterno.
+# IO::Socket::INET fa parte del core Perl: nessuna dipendenza nuova.
+#
+# Restituisce un hashref: nome => { hot => 0|1, probe_error => undef|stringa }
+sub _probe_hot_batch {
+    my ($port, $defaults) = @_;
+
+    my @names = sort keys %$defaults;
+    return {} if !@names;
+
+    my $sock = eval { IO::Socket::INET->new(
+        PeerAddr => '127.0.0.1', PeerPort => $port,
+        Proto => 'tcp', Timeout => 10) };
+    if (!$sock) {
+        # nessuna connessione: si ricade sul probe singolo
+        my %res;
+        for my $name (@names) {
+            my ($hot, $err) = _probe_hot($port, $name, $defaults->{$name});
+            $res{$name} = { hot => $hot, probe_error => $err };
+        }
+        return \%res;
+    }
+    binmode($sock);
+
+    my %res;
+    for my $name (@names) {
+        my $default = $defaults->{$name};
+        # CONFIG GET puo' restituire piu' valori: si normalizza a stringa.
+        $default = ref $default eq 'ARRAY' ? join(' ', @$default)
+                 : !defined $default      ? ''
+                 :                          "$default";
+
+        my $reply = _resp_command($sock, 'CONFIG', 'SET', $name, $default);
+
+        if (defined $reply && !ref $reply && $reply =~ /\A\+OK/) {
+            $res{$name} = { hot => 1, probe_error => undef };
+        }
+        elsif (defined $reply && !ref $reply && index(lc $reply, 'immutable') >= 0) {
+            $res{$name} = { hot => 0, probe_error => 'immutable' };
+        }
+        elsif (defined $reply && ref $reply eq 'HASH') {
+            # risposta di errore gia' decodificata
+            my $m = $reply->{error} // 'errore';
+            $res{$name} = {
+                hot => 0,
+                probe_error => (index(lc $m, 'immutable') >= 0)
+                                 ? 'immutable' : substr($m, 0, 160),
+            };
+        }
+        else {
+            $res{$name} = { hot => 0, probe_error => 'risposta non interpretabile' };
+        }
+    }
+    close($sock);
+    return \%res;
+}
+
+# Invia un comando RESP e legge una risposta.
+# Restituisce: "+OK..." come stringa, { error => "..." } per gli errori,
+# arrayref per le risposte multiple, undef se la connessione si chiude.
+sub _resp_command {
+    my ($sock, @args) = @_;
+
+    my $cmd = '*' . scalar(@args) . "\r\n";
+    for my $a (@args) {
+        $a = '' if !defined $a;
+        my $len = length($a);
+        $cmd .= "\$$len\r\n$a\r\n";
+    }
+    my $written = eval { syswrite($sock, $cmd) };
+    return undef if !defined $written;
+
+    return _resp_read($sock);
+}
+
+sub _resp_read {
+    my ($sock) = @_;
+
+    my $line = eval { <$sock> };
+    return undef if !defined $line;
+    $line =~ s/\r?\n\z//;
+    return undef if $line eq '';
+
+    my $type = substr($line, 0, 1);
+    my $rest = substr($line, 1);
+
+    if ($type eq '+') { return "+$rest" }
+    if ($type eq '-') { return { error => $rest } }
+    if ($type eq ':') { return 0 + $rest }
+
+    if ($type eq '$') {
+        my $len = 0 + $rest;
+        return undef if $len < 0;
+        my $buf = '';
+        while (length($buf) < $len + 2) {
+            my $n = sysread($sock, my $chunk, $len + 2 - length($buf));
+            return undef if !defined $n || $n == 0;
+            $buf .= $chunk;
+        }
+        return substr($buf, 0, $len);
+    }
+
+    if ($type eq '*') {
+        my $count = 0 + $rest;
+        return undef if $count < 0;
+        my @items;
+        for (1 .. $count) {
+            my $v = _resp_read($sock);
+            return undef if !defined $v;
+            push @items, $v;
+        }
+        return \@items;
+    }
+
+    return undef;
+}
+
 sub calibrate {
     my ($binary) = @_;
     my ($ver_out) = _run($binary, '--version');
@@ -248,7 +394,8 @@ sub calibrate {
         if (!$pid) {
             open(STDOUT, '>', "$workdir/boot.out");
             open(STDERR, '>&', \*STDOUT);
-            { no warnings 'exec'; exec { $binary } $binary, $conf; }
+            my @safe = PVE::RedisManager::Exec::prepare($binary, $conf);
+            { no warnings 'exec'; exec { $safe[0] } @safe; }
             POSIX::_exit(127);
         }
         waitpid($pid, 0);
@@ -275,15 +422,21 @@ sub calibrate {
         $defaults{ $lines[$i] } = $lines[ $i + 1 ];
     }
 
+    # una sola connessione per tutte le direttive (vedi _probe_hot_batch)
+    my $probed = _probe_hot_batch($port, \%defaults);
+
     my %directives;
     for my $name (keys %defaults) {
         my $default = $defaults{$name};
-        my ($hot, $err) = _probe_hot($port, $name, $default);
+        $default = ref $default eq 'ARRAY' ? join(' ', @$default)
+                 : !defined $default      ? ''
+                 :                          "$default";
+        my $p = $probed->{$name} // { hot => 0, probe_error => 'non verificata' };
         $directives{$name} = {
             default     => $default,
             type        => PVE::RedisManager::Directives::infer_type($name, $default),
-            hot         => $hot,
-            probe_error => $err,
+            hot         => $p->{hot},
+            probe_error => $p->{probe_error},
         };
     }
 

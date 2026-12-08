@@ -22,7 +22,10 @@ use JSON::PP ();
 # Ambiente isolato: PRM_HOME temporanea con una copia del DB reale.
 # PRM_HOME va impostata PRIMA di caricare Paths.
 # ---------------------------------------------------------------------------
-my $REAL_HOME = '/root/pve-redis-manager';
+# La directory dati reale (var/metrics.db) e' /var/lib/pve-redis-manager:
+# il codice sorgente vive in /root, ma i dati no, perche' devono essere
+# accessibili anche a www-data (pveproxy).
+my $REAL_HOME = '/var/lib/pve-redis-manager';
 my $tmp = File::Temp::tempdir(CLEANUP => 1);
 File::Path::make_path("$tmp/var", "$tmp/etc");
 

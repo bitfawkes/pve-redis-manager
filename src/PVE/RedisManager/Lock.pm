@@ -41,9 +41,10 @@ sub acquire {
     make_path($lock_dir, { mode => 0750 }) if !-d $lock_dir;
 
     my $lock_path = "$lock_dir/$LOCK_SCOPE.lock";
-    sysopen(my $fh, $lock_path, O_RDWR | O_CREAT, 0600)
+    # 0660 + gruppo www-data: lock condiviso tra root e pveproxy (www-data).
+    sysopen(my $fh, $lock_path, O_RDWR | O_CREAT, 0660)
         or die "impossibile aprire $lock_path: $!\n";
-    chmod(0600, $lock_path);
+    chmod(0660, $lock_path);
     # FD_CLOEXEC: il lock non deve propagarsi ai processi figli via exec.
     eval {
         my $flags = fcntl($fh, F_GETFD, 0);

@@ -25,13 +25,21 @@ sub _env {
 # PRM_HOME: usata PRM_HOME se impostata, altrimenti /opt/pve-redis-manager.
 # Se si usa il default e /opt/pve-redis-manager non esiste, si ricade sulla
 # directory del progetto (comportamento identico a paths.py).
+# Directory dati di sistema. Deve essere:
+#  - scrivibile dal proprietario del servizio di manutenzione (root);
+#  - LEGGIBILE (e attraversabile) da www-data, perche' pveproxy esegue
+#    l'API Redis in-process come utente www-data.
+# /root non soddisfa il secondo requisito: e' 0700. Per questo i dati NON
+# stanno sotto la home dell'utente ma in /var/lib.
+sub data_home { return _env('PRM_DATA_HOME', '/var/lib/pve-redis-manager') }
+
 sub prm_home {
-    my $home = _env('PRM_HOME', '/opt/pve-redis-manager');
-    if ($home eq '/opt/pve-redis-manager' && !-d '/opt/pve-redis-manager') {
-        my $root = _project_root();
-        $home = $root if defined $root;
-    }
-    return $home;
+    my $home = _env('PRM_HOME', '');
+    return $home if $home ne '';
+    # PRM_HOME coincide con la directory dati: e' li' che vivono var/ ed etc/.
+    # In questo modo sia root (manutenzione) sia www-data (API via pveproxy)
+    # lavorano sugli stessi file senza toccare /root.
+    return data_home();
 }
 
 # Radice del progetto ricavata dalla posizione del file su disco.
@@ -119,6 +127,8 @@ sub ensure_dirs {
                 tmp_dir(), log_dir());
     for my $d (@dirs) {
         next if -d $d;
+        # 0750 = proprietario root, gruppo www-data in lettura/scrittura.
+        # Serve a pveproxy, i cui worker girano come www-data.
         make_path($d, { mode => 0750, error => \my $err });
         if ($err && @$err) {
             die "impossibile creare $d: $err->[0]{error}\n";

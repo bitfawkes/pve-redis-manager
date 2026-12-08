@@ -97,6 +97,125 @@ sub resolve_perms {
 # Risorse PVE
 # ---------------------------------------------------------------------------
 
+# Lettura delle risorse PVE.
+#
+# PERCHE' NON SI USA PIU' `pvesh`:
+# pvesh e' un client CLI che apre un socket verso pveproxy e pretende di
+# girare come root. L'API Redis invece viene eseguita DENTRO pveproxy, nei
+# worker che girano come www-data: li' ogni invocazione falliva con
+#   "pvesh fallito: please run as root"
+# e la scheda Workload restava vuota.
+#
+# Le stesse informazioni sono disponibili in-process tramite i moduli Perl di
+# PVE, che sono gia' caricati nel processo e non richiedono privilegi extra.
+# In caso di indisponibilita' si ricade su pvesh (utile fuori da pveproxy).
+
+# Elenco VM/CT letto direttamente da /etc/pve/.vmlist.
+#
+# PERCHE' QUESTO METODO
+# --------------------
+# L'API Redis gira DENTRO pveproxy, nei worker che girano come www-data.
+# In quel contesto:
+#   - `pvesh` fallisce ("please run as root"): e' un client CLI che pretende
+#     privilegi di root, e la scheda Workload restava vuota (HTTP 400);
+#   - PVE::Cluster::get_vmlist() restituisce 0 elementi, perche' si aspetta
+#     l'ambiente IPC completo del nodo;
+#   - PVE::DataCenterConfig::get_resource_list() non esiste in PVE 9.
+#
+# /etc/pve/.vmlist e' invece leggibile dal gruppo www-data (modo 0640
+# root:www-data) ed e' il file che PVE stesso mantiene aggiornato: contiene
+# per ogni guest l'id, il nodo e il tipo. E' quindi la fonte corretta e
+# sufficiente per questa vista, senza privilegi aggiuntivi ne' nuove
+# dipendenze.
+sub _pve_cluster_resources {
+    my $path = '/etc/pve/.vmlist';
+    return undef if !-e $path || !-r $path;
+
+    my $raw = eval {
+        open(my $fh, '<', $path) or return undef;
+        local $/ = undef;
+        my $t = <$fh>;
+        close($fh);
+        $t;
+    };
+    return undef if !defined $raw || $raw eq '';
+
+    my $data = eval { JSON::PP->new->decode($raw) };
+    return undef if !$data || ref $data ne 'HASH';
+    my $ids = $data->{ids};
+    return undef if !$ids || ref $ids ne 'HASH';
+
+    my @out;
+    for my $vmid (sort { $a <=> $b } keys %$ids) {
+        my $e = $ids->{$vmid};
+        next if ref $e ne 'HASH';
+        my $type = $e->{type} // '';
+        next if $type ne 'qemu' && $type ne 'lxc';
+        my $node = $e->{node} // '';
+        push @out, {
+            vmid   => $vmid + 0,
+            node   => $node,
+            type   => $type,
+            name   => _guest_name($node, $type, $vmid),
+            status => _guest_status($type, $vmid),
+        };
+    }
+    return \@out;
+}
+
+# Nome del guest dal file di configurazione.
+# qemu: "name: <stringa>";  lxc: "hostname: <stringa>".
+# Entrambe le directory sono leggibili dal gruppo www-data, quindi la lettura
+# funziona anche dentro pveproxy.
+sub _guest_name {
+    my ($node, $type, $vmid) = @_;
+    return undef if !defined $vmid || $vmid !~ /\A\d+\z/;
+    my $dir = ($type eq 'qemu') ? 'qemu-server' : 'lxc';
+    for my $path ("/etc/pve/$dir/$vmid.conf",
+                  "/etc/pve/nodes/$node/$dir/$vmid.conf") {
+        next if !-f $path || !-r $path;
+        my $raw = eval {
+            open(my $fh, '<', $path) or return undef;
+            local $/ = undef;
+            my $t = <$fh>;
+            close($fh);
+            $t;
+        };
+        next if !defined $raw;
+        for my $line (split(/\n/, $raw)) {
+            if ($line =~ /\A(?:name|hostname)\s*:\s*(.+?)\s*\z/) {
+                return $1;
+            }
+        }
+    }
+    return undef;
+}
+
+# Stato del guest letto dai cgroup (sempre leggibili, nessun privilegio).
+#
+# Si usa il filesystem dei cgroup perche' e' l'unica sorgente affidabile in
+# questo contesto: i file .pid di /run/qemu-server sono 0600 root:root e il
+# comando "qm"/"pct" non esiste come binario separato in PVE 9. I cgroup
+# invece sono visibili a tutti:
+#   VM  -> /sys/fs/cgroup/qemu.slice/<vmid>.scope
+#   CT  -> /sys/fs/cgroup/lxc/<vmid>
+sub _guest_status {
+    my ($type, $vmid) = @_;
+    return undef if !defined $vmid || $vmid !~ /\A\d+\z/;
+    my @candidates = ($type eq 'qemu')
+        ? ("/sys/fs/cgroup/qemu.slice/$vmid.scope")
+        : ("/sys/fs/cgroup/lxc/$vmid");
+    # fallback incrociato: il tipo dichiarato in .vmlist puo' non corrispondere
+    push @candidates, "/sys/fs/cgroup/qemu.slice/$vmid.scope",
+                      "/sys/fs/cgroup/lxc/$vmid";
+    my %seen;
+    for my $c (@candidates) {
+        next if $seen{$c}++;
+        return 'running' if -e $c;
+    }
+    return 'stopped';
+}
+
 sub _run_pvesh {
     my ($args, $timeout) = @_;
     $timeout = 15 if !defined $timeout;
@@ -107,6 +226,19 @@ sub _run_pvesh {
 
 # Elenco VM/CT dal cluster PVE (API nativa, sola lettura).
 sub pve_resources {
+    # 1. via API in-process (funziona anche come www-data dentro pveproxy)
+    my $inproc = _pve_cluster_resources();
+    if (defined $inproc && ref $inproc eq 'ARRAY') {
+        # solo VM (qemu) e container (lxc): le altre voci (storage, node)
+        # non interessano ai workload.
+        my @vms = grep {
+            ref $_ eq 'HASH'
+                && (($_->{type} // '') eq 'qemu' || ($_->{type} // '') eq 'lxc')
+        } @$inproc;
+        return \@vms;
+    }
+
+    # 2. ripiego: CLI pvesh (richiede root)
     _err('pvesh non disponibile (non e\' un nodo Proxmox?)') if !-e $PVESH;
     my ($rc, $out, $err) = _run_pvesh(
         [ 'get', '/cluster/resources', '--type', 'vm', '--output-format', 'json' ]);

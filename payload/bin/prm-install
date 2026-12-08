@@ -45,6 +45,9 @@ if (!defined $PRM_HOME || $PRM_HOME eq '') {
 }
 my $PVE_MANAGER_DIR = '/usr/share/pve-manager';
 my $PVE_PERL_DIR    = '/usr/share/perl5/PVE';
+# Directory dati condivisa: deve essere accessibile a root E a www-data,
+# quindi non puo' stare sotto /root (0700).
+my $PRM_DATA_HOME   = $ENV{PRM_DATA_HOME} // '/var/lib/pve-redis-manager';
 my $PVE_SYS_CONF_DIR = '/etc/pve-redis';
 my $PVE_SYS_DATA_DIR = '/var/lib/pve-redis';
 my $SYSTEMD_DIR     = '/etc/systemd/system';
@@ -291,6 +294,72 @@ sub step_backend {
     return 1;
 }
 
+# Installa PVE::RedisManager::* nell'@INC di sistema e prepara la directory
+# dati condivisa.
+#
+# PERCHE' NON BASTA <PRM_HOME>/src:
+# pveproxy carica PVE::API2::Redis nei propri worker, che girano come utente
+# www-data. /root e' 0700, quindi www-data non puo' nemmeno attraversarlo:
+# aggiungere <PRM_HOME>/src a @INC faceva fallire la ricerca di QUALSIASI
+# modulo ("Can't locate AnyEvent/Log.pm: Permission denied") mandando in
+# crash-loop pveproxy e rendendo irraggiungibile la WebGUI.
+#
+# La directory dati deve inoltre essere leggibile e scrivibile sia da root
+# (unita' di manutenzione) sia da www-data (API in-process): va quindi in
+# /var/lib, non sotto la home dell'utente.
+sub step_perl_modules {
+    info('--- moduli Perl in @INC di sistema ---');
+    my $dst_root = "$PVE_PERL_DIR/RedisManager";
+    if ($DRYRUN) {
+        info("(dry-run) copia di src/PVE/RedisManager -> $dst_root");
+        info("(dry-run) directory dati $PRM_DATA_HOME (root:www-data 2770)");
+        return 1;
+    }
+
+    make_path($dst_root, { mode => 0755 });
+    my $src_root = "$REPO_ROOT/src/PVE/RedisManager";
+    if (!-d $src_root) { err("sorgente moduli assente: $src_root"); return 0; }
+
+    my $copy_tree;
+    $copy_tree = sub {
+        my ($src, $dst) = @_;
+        opendir(my $dh, $src) or return 0;
+        my @e = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+        closedir($dh);
+        for my $e (@e) {
+            my $s = "$src/$e";
+            my $d = "$dst/$e";
+            if (-d $s) {
+                make_path($d, { mode => 0755 });
+                $copy_tree->($s, $d) or return 0;
+            }
+            elsif ($e =~ /\.pm$/) {
+                copy($s, $d) or return 0;
+                chmod(0644, $d);
+            }
+        }
+        return 1;
+    };
+    if (!$copy_tree->($src_root, $dst_root)) {
+        err("installazione dei moduli in $dst_root fallita");
+        return 0;
+    }
+    # leggibili da www-data
+    system('chmod', '-R', 'a+rX', $dst_root) == 0
+        or info('avviso: chmod -R a+rX su ' . $dst_root . ' fallito');
+    info("moduli installati in $dst_root (leggibili da www-data)");
+
+    # directory dati: gruppo www-data, setgid per ereditarieta'
+    for my $d ($PRM_DATA_HOME, "$PRM_DATA_HOME/var", "$PRM_DATA_HOME/etc") {
+        make_path($d, { mode => 2770 });
+    }
+    system('chown', '-R', 'root:www-data', $PRM_DATA_HOME);
+    system('chmod', '-R', 'g+rwX', $PRM_DATA_HOME);
+    system('find', $PRM_DATA_HOME, '-type', 'd', '-exec', 'chmod', '2770', '{}', ';');
+    info("directory dati pronta: $PRM_DATA_HOME (root:www-data)");
+    return 1;
+}
+
 sub step_secrets {
     info('--- segreto del proxy ---');
     if ($DRYRUN) { info('(dry-run) proxy.secret'); return 1; }
@@ -392,6 +461,9 @@ sub step_units {
         my $tpl = slurp("$REPO_ROOT/payload/services/$u");
         if (!defined $tpl) { err("modello $u non trovato"); return 0; }
         $tpl =~ s/\@\@PRM_HOME\@\@/$PRM_HOME/g;
+        # PRM_DATA_HOME e' la directory dati condivisa con www-data.
+        $tpl =~ s/\@\@PRM_DATA_HOME\@\@/$PRM_DATA_HOME/g;
+        $tpl =~ s/\@\@PRM_HOME_CODE\@\@/$PRM_HOME/g;
         $tpl =~ s/\@\@MANAGER_PORT\@\@/8443/g;
         my $dst = "$SYSTEMD_DIR/$u";
         next if -f $dst && (slurp($dst) // '') eq $tpl;
@@ -536,6 +608,9 @@ sub main {
         [ 'preflight', \&step_preflight ],
         [ 'apt',       \&step_apt ],
         [ 'backend',   \&step_backend ],
+        # dopo il backend: i moduli vanno in @INC di sistema PRIMA che
+        # pveproxy possa caricarli, e la directory dati deve esistere.
+        [ 'perlmods',  \&step_perl_modules ],
         [ 'secrets',   \&step_secrets ],
         [ 'sysctl',    \&step_sysctl ],
         [ 'pve',       \&step_pve_files ],
