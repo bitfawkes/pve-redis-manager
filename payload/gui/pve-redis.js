@@ -12,11 +12,43 @@ console.info('pve-redis: estensione UI nativa caricata (v4.2)');
 Ext.define('PVE.redis.Utils', {
     singleton: true,
 
+    // Dialog di conferma con bottoni LOCALIZZATI.
+    // Ext.Msg.confirm() usa le etichette inglesi "Yes"/"No": il resto
+    // della WebGUI usa Ext.Msg.show con buttonText esplicito (pattern
+    // verificato in pvemanagerlib.js). Il callback riceve 'yes'/'no',
+    // quindi la logica dei chiamanti non cambia.
+    confirm: function(title, msg, callback) {
+        Ext.Msg.show({
+            title: title,
+            message: msg,
+            icon: Ext.Msg.QUESTION,
+            buttons: Ext.Msg.YESNO,
+            buttonText: { yes: gettext('Si'), no: gettext('No') },
+            fn: function(btn) {
+                if (callback) { callback(btn); }
+            },
+        });
+        // Ext.Msg e' un singleton: i bottoni delle chiamate precedenti
+        // restano nel DOM. Si nascondono per avere solo Si/No.
+        var win = Ext.Msg.getDialog();
+        if (win) {
+            win.query('button').forEach(function(b) {
+                if (b.text !== gettext('Si') && b.text !== gettext('No')) {
+                    b.hide();
+                }
+            });
+        }
+    },
+
+    // Delegato al formatter NATIVO PVE: stessa unita' (IEC), stessa
+    // formattazione, stessa localizzazione del resto della WebGUI.
+    // La vecchia implementazione locale produceva output leggermente
+    // diverso (es. "1024.0 KiB" invece di "1.00 MiB" ai confini).
     fmtBytes: function(v) {
-        if (v === null || v === undefined || isNaN(v)) { return '-'; }
-        var n = Number(v), units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'], i = 0;
-        while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-        return n.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+        if (v === null || v === undefined || v === '' || isNaN(v)) {
+            return '-';
+        }
+        return Proxmox.Utils.format_size(Number(v));
     },
 
     fmtNum: function(v) {
@@ -873,7 +905,7 @@ Ext.define('PVE.redis.InstancesGrid', {
                 handler: function() {
                     var r = me.selected();
                     if (!r) { return; }
-                    Ext.Msg.confirm(gettext('Conferma'),
+                    PVE.redis.Utils.confirm(gettext('Conferma'),
                         gettext('Eliminare l\'istanza') + ' "' +
                         r.get('name') + '"?',
                         function(btn) {
@@ -1439,7 +1471,7 @@ Ext.define('PVE.redis.UI', {
                   handler: function() {
                       var r = win.down('#grid').getSelection()[0];
                       if (!r) { return; }
-                      Ext.Msg.confirm(gettext('Conferma'),
+                      PVE.redis.Utils.confirm(gettext('Conferma'),
                           gettext('Ripristinare questa versione? '
                                   + '(crea una modifica in staging)'),
                           function(btn) {
@@ -2148,13 +2180,20 @@ Ext.define('PVE.redis.CardDashboard', {
         // nodo), grafici ogni 30 s (RRDStore)
         me._taskSummary = Ext.TaskManager.start({
             run: function() {
-                if (!me.destroyed) { me.loadSummary(); }
+                // Guardia anti-sovrapposizione (equivalente del backoff di
+                // Proxmox.data.UpdateStore): con Ext.TaskManager a intervallo
+                // fisso una risposta lenta accumula chiamate concorrenti.
+                if (me.destroyed || me._summaryBusy) { return; }
+                me._summaryBusy = true;
+                try { me.loadSummary(); } finally { me._summaryBusy = false; }
             },
             interval: 5000,
         });
         me._taskCharts = Ext.TaskManager.start({
             run: function() {
-                if (!me.destroyed) { me.loadCharts(); }
+                if (me.destroyed || me._chartsBusy) { return; }
+                me._chartsBusy = true;
+                try { me.loadCharts(); } finally { me._chartsBusy = false; }
             },
             interval: 30000,
         });
@@ -2984,7 +3023,7 @@ Ext.define('PVE.redis.CardProfiles', {
                     PVE.redis.API.post('/profiles/' +
                         encodeURIComponent(r.get('name')) + '/apply-preview',
                         { instance: v.instance, mode: v.mode }).then(function(p) {
-                        Ext.Msg.confirm(gettext('Conferma'),
+                        PVE.redis.Utils.confirm(gettext('Conferma'),
                             gettext('Applicare il profilo creando una modifica '
                                     + 'in staging?'),
                             function(btn) {
@@ -3758,7 +3797,12 @@ Ext.define('PVE.redis.ClusterCard', {
         me.load();
         // cadenza come lo stato del Sommario Datacenter (3 s)
         me._task = Ext.TaskManager.start({
-            run: function() { if (!me.destroyed) { me.load(); } },
+            run: function() {
+                // Anti-sovrapposizione: vedi me._taskSummary.
+                if (me.destroyed || me._loadBusy) { return; }
+                me._loadBusy = true;
+                try { me.load(); } finally { me._loadBusy = false; }
+            },
             interval: 3000,
         });
     },
@@ -3880,7 +3924,7 @@ Ext.define('PVE.redis.CardBackup', {
                         var i = me.selectedInst();
                         var b = me.selectedBk();
                         if (!i || !b) { return; }
-                        Ext.Msg.confirm(gettext('Conferma'),
+                        PVE.redis.Utils.confirm(gettext('Conferma'),
                             gettext('Eliminare il backup') + ' "' +
                             b.get('id') + '"?',
                             function(btn) {
