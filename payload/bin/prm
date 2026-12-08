@@ -1,0 +1,495 @@
+#!/usr/bin/perl
+# prm — interfaccia a riga di comando di pve-redis-manager.
+#
+# Implementazione Perl nativa: sostituisce prm/cli.py.
+# Mantiene comandi, parametri, output JSON e codici di uscita del
+# riferimento, cosi' i timer systemd e le procedure operative continuano a
+# funzionare senza modifiche.
+#
+# Codici di uscita: 0 = successo, 1 = errore operativo, 2 = uso errato.
+# L'output è sempre JSON su STDOUT; gli errori su STDOUT come {"error": ...}
+# (stessa forma del riferimento) e su STDERR un messaggio leggibile.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use lib "$FindBin::RealBin/../lib", "$FindBin::RealBin/../src";
+
+use JSON::PP;
+
+my $JSON = JSON::PP->new->canonical->pretty;
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+sub _out {
+    my ($data) = @_;
+    print $JSON->encode($data);
+    return 0;
+}
+
+sub _fail {
+    my ($msg) = @_;
+    $msg = 'errore' if !defined $msg;
+    $msg =~ s/\s+$//;
+    print $JSON->encode({ error => $msg });
+    print STDERR "prm: $msg\n";
+    return 1;
+}
+
+sub _bool_flag { return $_[0] ? 1 : 0 }
+
+# ---------------------------------------------------------------------------
+# Caricamento dei moduli (dopo aver impostato PRM_HOME, se serve)
+# ---------------------------------------------------------------------------
+
+sub _load_modules {
+    require PVE::RedisManager::Paths;
+    require PVE::RedisManager::Store;
+    require PVE::RedisManager::Instances;
+    require PVE::RedisManager::Acl;
+    require PVE::RedisManager::Backup;
+    require PVE::RedisManager::Caps;
+    require PVE::RedisManager::Change;
+    require PVE::RedisManager::Directives;
+    require PVE::RedisManager::FWStatus;
+    require PVE::RedisManager::Health;
+    require PVE::RedisManager::Metrics;
+    require PVE::RedisManager::Profiles;
+    require PVE::RedisManager::RedisConf;
+    require PVE::RedisManager::Secrets;
+    require PVE::RedisManager::Updates;
+    require PVE::RedisManager::Validate;
+    require PVE::RedisManager::Workloads;
+    return;
+}
+
+sub _store { return PVE::RedisManager::Store::get_store() }
+
+# ---------------------------------------------------------------------------
+# Opzioni: parsing minimale compatibile con argparse
+# ---------------------------------------------------------------------------
+
+# Converte @ARGV in (comando, azione, posizionali, opzioni).
+# Le opzioni con valore consumano l'argomento successivo; i flag sono 1.
+my %VALUE_OPTS = map { $_ => 1 } qw(
+    --port --bind --guest-bind --profile --memory --cpu --description
+    --new-name --lines --pid --change --comment --actor --username --password
+    --role --instance --keys --channels --commands --perms --timeout
+    --backup --mode --target --frequency --policy-mode --keep --vmids
+    --host --set
+);
+my %BOOL_OPTS = map { $_ => 1 } qw(
+    --no-start --keep-data --copy-data --confirm --keep-user --allow-restart
+    --boot-test --refresh
+);
+
+sub _parse_args {
+    my (@argv) = @_;
+    my @positional;
+    my %opt;
+    my @set;
+
+    while (@argv) {
+        my $a = shift @argv;
+        if ($a eq '--') { push @positional, @argv; last; }
+        if ($a =~ /^--set$/) {
+            my $k = shift @argv;
+            my $v = shift @argv;
+            push @set, [ $k, $v ];
+            next;
+        }
+        if ($a =~ /^--([a-z0-9-]+)(?:=(.*))?$/) {
+            my $name = "--$1";
+            my $inline = $2;
+            if ($BOOL_OPTS{$name}) {
+                $opt{$name} = 1;
+                next;
+            }
+            if ($VALUE_OPTS{$name}) {
+                $opt{$name} = defined $inline ? $inline : shift @argv;
+                next;
+            }
+            die "opzione non riconosciuta: $name\n";
+        }
+        if ($a =~ /^-/) {
+            die "opzione non riconosciuta: $a\n";
+        }
+        push @positional, $a;
+    }
+    $opt{'--set'} = \@set if @set;
+    return (\%opt, \@positional);
+}
+
+sub _need { 
+    my ($opt, $name) = @_;
+    my $v = $opt->{$name};
+    die "opzione obbligatoria: $name\n" if !defined $v || "$v" eq '';
+    return $v;
+}
+
+# ---------------------------------------------------------------------------
+# Comandi
+# ---------------------------------------------------------------------------
+
+sub cmd_system {
+    my ($opt, $pos) = @_;
+    my $d = _store()->data();
+    my $count = sub { my $h = shift; return ref $h eq 'HASH' ? scalar keys %$h : 0 };
+    my $ver = _manager_version();
+    return _out({
+        manager_version => $ver,
+        node            => scalar((POSIX::uname())[1]),
+        instances       => $count->($d->{instances}),
+        profiles        => $count->($d->{profiles}),
+        workloads       => $count->($d->{workloads}),
+    });
+}
+
+sub _manager_version {
+    my $p = PVE::RedisManager::Paths::home() . '/VERSION';
+    my $v;
+    if (open(my $fh, '<', $p)) { local $/ = undef; $v = <$fh>; close($fh); }
+    return '1.0.0' if !defined $v;
+    $v =~ s/^\s+//; $v =~ s/\s+$//;
+    return $v eq '' ? '1.0.0' : $v;
+}
+
+sub cmd_caps {
+    my ($opt, $pos) = @_;
+    if ($opt->{'--refresh'}) {
+        my $report;
+        my $bins = PVE::RedisManager::Caps::find_binaries();
+        for my $path (sort keys %{ (ref $bins eq 'HASH' ? $bins : {}) }) {
+            my $r = eval { PVE::RedisManager::Caps::calibrate($path) };
+            if ($r) { $report = $r; last; }
+        }
+        return _fail('nessun binario redis-server calibrabile') if !$report;
+        return _out($report);
+    }
+    return _out({
+        binaries => PVE::RedisManager::Caps::find_binaries(),
+        reports  => PVE::RedisManager::Caps::list_reports(),
+    });
+}
+
+sub cmd_firewall {
+    my ($opt, $pos) = @_;
+    my @ids;
+    my $v = $opt->{'--vmids'};
+    if (defined $v && $v ne '') {
+        for my $x (split(/,/, $v)) {
+            $x =~ s/^\s+//; $x =~ s/\s+$//;
+            next if $x eq '';
+            die "vmids deve essere una lista di interi\n" if $x !~ /^\d+$/;
+            push @ids, int($x);
+        }
+    }
+    return _out(PVE::RedisManager::FWStatus::status(\@ids));
+}
+
+sub cmd_instance {
+    my ($opt, $pos) = @_;
+    my $action = shift @$pos or die "azione richiesta\n";
+    my $name   = $pos->[0];
+    my $st     = _store();
+
+    if ($action eq 'list') {
+        my $all = PVE::RedisManager::Instances::list_instances($st);
+        my @out;
+        for my $n (sort keys %{ (ref $all eq 'HASH' ? $all : {}) }) {
+            my $s = PVE::RedisManager::Instances::status($st, $n);
+            my %v = %{ $all->{$n} };
+            $v{status} = $s->{active};
+            push @out, \%v;
+        }
+        return _out(\@out);
+    }
+    die "nome istanza richiesto\n" if !defined $name || $name eq '';
+
+    if ($action eq 'create') {
+        my %spec = (name => $name);
+        $spec{port}        = int($opt->{'--port'}) if defined $opt->{'--port'};
+        $spec{bind}        = $opt->{'--bind'} if defined $opt->{'--bind'};
+        $spec{guest_bind}  = $opt->{'--guest-bind'} if defined $opt->{'--guest-bind'};
+        $spec{description} = $opt->{'--description'} if defined $opt->{'--description'};
+        $spec{apply_profile} = $opt->{'--profile'} if defined $opt->{'--profile'};
+        my %res;
+        $res{memory_max} = $opt->{'--memory'} if defined $opt->{'--memory'};
+        $res{cpu}        = int($opt->{'--cpu'}) if defined $opt->{'--cpu'};
+        $spec{resources} = \%res if %res;
+        return _out(PVE::RedisManager::Instances::create_instance(
+            $st, \%spec,
+            { start  => $opt->{'--no-start'} ? 0 : 1,
+              enable => 1 }));
+    }
+    return _out(PVE::RedisManager::Instances::delete_instance($st, $name,
+            _bool_flag($opt->{'--keep-data'}))) if $action eq 'delete';
+    return _out(PVE::RedisManager::Instances::control($st, $name, $action))
+        if $action =~ /^(?:start|stop|restart|enable|disable)$/;
+    return _out(PVE::RedisManager::Instances::status($st, $name))
+        if $action eq 'status';
+    return _out(PVE::RedisManager::Instances::journal($st, $name,
+            $opt->{'--lines'} // 200)) if $action eq 'logs';
+    return _out(PVE::RedisManager::Instances::get_instance($st, $name))
+        if $action eq 'show';
+    return _out(PVE::RedisManager::Instances::clone_instance($st, $name,
+            _need($opt, '--new-name'), _bool_flag($opt->{'--copy-data'})))
+        if $action eq 'clone';
+    return _out(PVE::RedisManager::Instances::ensure_instance_auth($st, $name))
+        if $action eq 'auth-migrate';
+    return _out(PVE::RedisManager::Instances::connections($st, $name))
+        if $action eq 'connections';
+    return _out(PVE::RedisManager::Instances::latency_histogram($st, $name))
+        if $action eq 'latency';
+    return _out(PVE::RedisManager::Acl::acl_log($st, $name))
+        if $action eq 'acl-log';
+    return _out({
+        conformance => PVE::RedisManager::Profiles::check_profile_conformance($st, $name),
+        health      => PVE::RedisManager::Health::check($st, $name),
+    }) if $action eq 'persistence';
+    if ($action eq 'orphans') {
+        return _out(PVE::RedisManager::Instances::find_orphans($st));
+    }
+    die "azione non riconosciuta: $action\n";
+}
+
+sub cmd_config {
+    my ($opt, $pos) = @_;
+    my $action = shift @$pos or die "azione richiesta\n";
+    my $name   = $pos->[0];
+    my $st     = _store();
+
+    if ($action eq 'list') {
+        return _out(PVE::RedisManager::Change::list_changes($st));
+    }
+    die "nome istanza richiesto\n" if !defined $name || $name eq '';
+
+    if ($action eq 'show') {
+        my $inst = PVE::RedisManager::Instances::get_instance($st, $name);
+        my $text = '';
+        if (open(my $fh, '<', $inst->{conf_path})) {
+            local $/ = undef; $text = <$fh>; close($fh);
+        }
+        return _out({
+            instance => $name,
+            text => PVE::RedisManager::Secrets::redact_text($text // ''),
+        });
+    }
+    if ($action eq 'set') {
+        my $sets = $opt->{'--set'} // [];
+        die "specificare almeno un --set KEY VALUE\n" if !@$sets;
+        my %dirs = map { $_->[0] => $_->[1] } @$sets;
+        my $p = 'cli';
+        return _out(PVE::RedisManager::Secrets::redact_value(
+            PVE::RedisManager::Change::stage_config(
+                $name, { directives => \%dirs },
+                { actor => ($opt->{'--actor'} // 'cli'),
+                  comment => ($opt->{'--comment'} // '') })));
+    }
+    if ($action eq 'validate') {
+        my $inst = PVE::RedisManager::Instances::get_instance($st, $name);
+        my $text = '';
+        if (open(my $fh, '<', $inst->{conf_path})) {
+            local $/ = undef; $text = <$fh>; close($fh);
+        }
+        my $res = PVE::RedisManager::Validate::validate_conf(
+            ($text // ''),
+            version => $inst->{version},
+            boot_test => _bool_flag($opt->{'--boot-test'}),
+            binary => $inst->{binary});
+        delete $res->{conf} if ref $res eq 'HASH';
+        return _out($res);
+    }
+    if ($action eq 'apply') {
+        my $cid = _need($opt, '--change');
+        return _out(PVE::RedisManager::Change::apply_change(
+            $st, $cid, _bool_flag($opt->{'--allow-restart'}),
+            ($opt->{'--actor'} // 'cli')));
+    }
+    if ($action eq 'rollback') {
+        my $cid = _need($opt, '--change');
+        return _out(PVE::RedisManager::Change::rollback_change(
+            $st, $cid, 1, ($opt->{'--actor'} // 'cli')));
+    }
+    die "azione non riconosciuta: $action\n";
+}
+
+# DECISIONE A: nessun utente locale. Il comando esiste solo per guidare
+# l'operatore verso le API PVE native.
+sub cmd_user {
+    my ($opt, $pos) = @_;
+    return _fail('la gestione utenti e\' delegata a Proxmox VE: usare le API '
+        . 'PVE native (access/users). Nessun utente locale e\' previsto.');
+}
+
+sub cmd_workload {
+    my ($opt, $pos) = @_;
+    my $action = shift @$pos or die "azione richiesta\n";
+    my $st = _store();
+
+    return _out(PVE::RedisManager::Secrets::redact(
+        PVE::RedisManager::Workloads::list_workloads($st)))
+        if $action eq 'list';
+    return _out(PVE::RedisManager::Workloads::regenerate_workload_acls($st))
+        if $action eq 'regen';
+
+    my $vmid = $pos->[0];
+    die "vmid richiesto\n" if !defined $vmid || $vmid eq '';
+
+    return _out(PVE::RedisManager::Workloads::workload_status($st, $vmid))
+        if $action eq 'status';
+    return _out(PVE::RedisManager::Workloads::unset_workload($st, $vmid))
+        if $action eq 'unset';
+    return _out(PVE::RedisManager::Workloads::revoke_workload($st, $vmid))
+        if $action eq 'revoke';
+    return _out(PVE::RedisManager::Workloads::restore_workload($st, $vmid))
+        if $action eq 'restore';
+    return _out(PVE::RedisManager::Workloads::rotate_workload_password($st, $vmid))
+        if $action eq 'rotate';
+    return _out(PVE::RedisManager::Workloads::check_connectivity($st, $vmid,
+            $opt->{'--timeout'} // 4)) if $action eq 'check';
+    if ($action eq 'set') {
+        my %spec;
+        $spec{instance} = $opt->{'--instance'} if defined $opt->{'--instance'};
+        $spec{perms}    = $opt->{'--perms'} if defined $opt->{'--perms'};
+        $spec{keys}     = $opt->{'--keys'} if defined $opt->{'--keys'};
+        $spec{channels} = $opt->{'--channels'} if defined $opt->{'--channels'};
+        $spec{commands} = $opt->{'--commands'} if defined $opt->{'--commands'};
+        $spec{password} = $opt->{'--password'} if defined $opt->{'--password'};
+        return _out(PVE::RedisManager::Workloads::set_workload($st, $vmid, \%spec));
+    }
+    die "azione non riconosciuta: $action\n";
+}
+
+sub cmd_backup {
+    my ($opt, $pos) = @_;
+    my $action = shift @$pos or die "azione richiesta\n";
+    my $instance = $pos->[0];
+
+    return _out(PVE::RedisManager::Backup::read_last_backup())
+        if $action eq 'last';
+
+    die "nome istanza richiesto\n" if !defined $instance || $instance eq '';
+
+    my $bid = sub { 
+        my $b = $pos->[1] // $opt->{'--backup'};
+        die "specificare l'id del backup (posizionale o --backup)\n"
+            if !defined $b || $b eq '';
+        return $b;
+    };
+    my $mode = $opt->{'--mode'} // 'full';
+    my $comment = $opt->{'--comment'} // '';
+
+    return _out(PVE::RedisManager::Backup::list_backups($instance))
+        if $action eq 'list';
+    return _out(PVE::RedisManager::Backup::create_backup(
+            $instance, $mode, $comment)) if $action eq 'create';
+    # 'run' e' il comando usato dai timer systemd
+    return _out(PVE::RedisManager::Backup::run_backup_once(
+            $instance, $mode, ($comment eq '' ? 'timer' : $comment)))
+        if $action eq 'run';
+    return _out(PVE::RedisManager::Backup::verify_backup($instance, $bid->()))
+        if $action eq 'verify';
+    return _out(PVE::RedisManager::Backup::preview_restore(
+            $instance, $bid->(), $opt->{'--target'})) if $action eq 'preview';
+    return _out(PVE::RedisManager::Backup::restore_backup(
+            $instance, $bid->(), $opt->{'--target'},
+            _bool_flag($opt->{'--confirm'}), 0)) if $action eq 'restore';
+    return _out(PVE::RedisManager::Backup::delete_backup($instance, $bid->()))
+        if $action eq 'delete';
+    return _out(PVE::RedisManager::Backup::repair_backup(
+            $instance, $bid->(), _bool_flag($opt->{'--confirm'})))
+        if $action eq 'repair';
+    if ($action eq 'policy') {
+        my $pa = $opt->{'--policy-action'} // 'show';
+        return _out(PVE::RedisManager::Backup::get_backup_policy($instance))
+            if $pa eq 'show';
+        my %spec = (enabled => ($pa eq 'enable' ? 1 : 0));
+        $spec{frequency} = $opt->{'--frequency'} if defined $opt->{'--frequency'};
+        $spec{mode}      = $opt->{'--policy-mode'} if defined $opt->{'--policy-mode'};
+        $spec{keep}      = int($opt->{'--keep'}) if defined $opt->{'--keep'};
+        return _out(PVE::RedisManager::Backup::set_backup_policy($instance, \%spec));
+    }
+    die "azione non riconosciuta: $action\n";
+}
+
+# 'serve' non esiste piu': l'API e' servita da pveproxy tramite
+# PVE::API2::Redis. Il comando resta per dare un errore esplicito.
+sub cmd_serve {
+    my ($opt, $pos) = @_;
+    return _fail('il servizio HTTP standalone non esiste piu\': l\'API e\' '
+        . 'esposta da pveproxy su /api2/json/redis (PVE::API2::Redis).');
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+my %COMMANDS = (
+    system   => \&cmd_system,
+    caps     => \&cmd_caps,
+    firewall => \&cmd_firewall,
+    instance => \&cmd_instance,
+    config   => \&cmd_config,
+    user     => \&cmd_user,
+    workload => \&cmd_workload,
+    backup   => \&cmd_backup,
+    serve    => \&cmd_serve,
+);
+
+sub main {
+    my @argv = @_;
+    if (!@argv || $argv[0] =~ /^(?:-h|--help|-help)$/) {
+        print usage();
+        return @argv ? 0 : 2;
+    }
+    my $cmd = shift @argv;
+    if (!exists $COMMANDS{$cmd}) {
+        print STDERR "comando non riconosciuto: $cmd\n";
+        print STDERR usage();
+        return 2;
+    }
+
+    my ($opt, $pos);
+    my $ok = eval {
+        ($opt, $pos) = _parse_args(@argv);
+        _load_modules();
+        1;
+    };
+    if (!$ok) {
+        my $e = $@; $e =~ s/\s+$//;
+        return _fail($e);
+    }
+
+    my $rc = eval { $COMMANDS{$cmd}->($opt, $pos) };
+    if ($@) {
+        my $e = $@; $e =~ s/\s+$//;
+        return _fail($e);
+    }
+    return defined $rc ? $rc : 0;
+}
+
+sub usage {
+    return <<'EOT';
+uso: prm <comando> [azione] [argomenti] [opzioni]
+
+comandi:
+  system                      informazioni sul nodo e sui conteggi
+  caps [--refresh]            binari Redis e report di capacita'
+  firewall status [--vmids a,b]  stato del firewall del nodo
+  instance list|create|delete|clone|start|stop|restart|enable|disable
+           status|logs|show|auth-migrate|orphans|persistence|latency
+           connections|acl-log
+  config   show|set|validate|apply|rollback|list
+  workload list|set|unset|regen|status|revoke|restore|rotate|check
+  backup   list|create|run|policy|last|verify|preview|restore|delete|repair
+  user                        (delegato alle API PVE native)
+
+Ogni comando stampa JSON su stdout. Uscita: 0 ok, 1 errore, 2 uso errato.
+EOT
+}
+
+exit main(@ARGV);
