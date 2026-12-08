@@ -266,43 +266,28 @@ sub _instance_password {
     return (defined $pw && !ref $pw) ? $pw : undef;
 }
 
+# Esegue "redis-cli -p PORT @args" e restituisce (rc, stdout, stderr).
+#
+# La password NON passa mai negli argv: viene consegnata al solo processo
+# figlio tramite REDISCLI_AUTH (regola S04). L'esecuzione e' delegata a
+# PVE::RedisManager::Instances::_capture, che usa select() su stdout e stderr
+# e quindi non va in deadlock quando una delle due pipe si riempie.
 sub _redis_cli {
     my ($inst, $args) = @_;
     my $port = $inst->{port} or die "istanza senza porta\n";
     my $pw = _instance_password($inst);
 
-    pipe(my $r_out, my $w_out) or die "pipe: $!\n";
-    pipe(my $r_err, my $w_err) or die "pipe: $!\n";
+    require PVE::RedisManager::Instances;
+    my %env = (REDISCLI_AUTH => (defined $pw ? $pw : undef));
 
-    my $pid = fork();
-    die "fork fallito: $!\n" if !defined $pid;
+    my ($rc, $out, $err) =
+        PVE::RedisManager::Instances::_capture(
+            'redis-cli', '-p', $port, @$args, { env => \%env, timeout => 10 });
 
-    if ($pid == 0) {
-        # Figlio: nessuna shell.
-        close $r_out; close $r_err;
-        open(STDOUT, '>&', $w_out) or POSIX::_exit(127);
-        open(STDERR, '>&', $w_err) or POSIX::_exit(127);
-        close $w_out; close $w_err;
-
-        if (defined $pw && $pw ne '') { $ENV{REDISCLI_AUTH} = $pw }
-        else                          { delete $ENV{REDISCLI_AUTH} }
-
-        # 'exec' riuscito non ritorna: il warning "unlikely to be reached"
-        # e' atteso e va soppresso solo qui.
-        no warnings 'exec';
-        exec { 'redis-cli' } ('redis-cli', '-p', $port, @$args);
-        POSIX::_exit(127);
-    }
-
-    close $w_out; close $w_err;
-    local $/;
-    my $out = <$r_out> // '';
-    my $err = <$r_err> // '';
-    close $r_out; close $r_err;
-    waitpid($pid, 0);
-    my $rc = $? >> 8;
-
-    chomp $out; chomp $err;
+    $out = '' if !defined $out;
+    $err = '' if !defined $err;
+    chomp $out;
+    chomp $err;
     return ($rc, $out, $err);
 }
 

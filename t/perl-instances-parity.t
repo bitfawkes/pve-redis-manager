@@ -321,4 +321,46 @@ is(PVE::RedisManager::Instances::is_private_ip(''), 0,
     like($n, qr/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/, 'now: formato ISO');
 }
 
+# ---------------------------------------------------------------------------
+# _capture: nessun deadlock, propagazione di exit code e segnali
+# ---------------------------------------------------------------------------
+# Il caso che conta e' lo stderr abbondante: con una lettura sequenziale delle
+# pipe il processo figlio si blocca quando il buffer da 64 KiB si riempie e il
+# padre resta in attesa di EOF. Qui il test FALLISCE (per timeout) se il
+# deadlock viene reintrodotto.
+{
+    my $t0 = Time::HiRes::time();
+    my ($rc, $out, $err) = PVE::RedisManager::Instances::_capture(
+        'bash', '-c',
+        'for i in $(seq 1 20000); do echo "riga di errore $i con riempimento" >&2; done; echo fine');
+    my $dt = Time::HiRes::time() - $t0;
+    is($rc, 0, '_capture: stderr abbondante termina con rc=0');
+    is($out, "fine\n", '_capture: stdout corretto con stderr abbondante');
+    cmp_ok(length($err), '>', 600_000,
+           '_capture: stderr abbondante catturato per intero');
+    cmp_ok($dt, '<', 15, '_capture: nessun deadlock (tempo contenuto)');
+
+    my ($rc2, $out2, $err2) = PVE::RedisManager::Instances::_capture(
+        'bash', '-c',
+        'for i in $(seq 1 20000); do echo "riga stdout $i con riempimento"; done; echo err >&2');
+    ok($rc2 == 0, '_capture: stdout abbondante termina con rc=0');
+    cmp_ok(length($out2), '>', 600_000, '_capture: stdout abbondante catturato');
+    is($err2, "err\n", '_capture: stderr corretto con stdout abbondante');
+
+    $out2 = $err2 = undef;
+    my ($rc3) = PVE::RedisManager::Instances::_capture('bash', '-c', 'exit 42');
+    is($rc3, 42, '_capture: exit code propagato');
+
+    my ($rc4, undef, $err4) = PVE::RedisManager::Instances::_capture(
+        'bash', '-c', 'kill -TERM $$');
+    is($rc4, 128 + 15, '_capture: morte per segnale segnalata come 128+sig');
+    like($err4, qr/segnale 15/, '_capture: messaggio del segnale');
+
+    my ($rc5, $o5, $e5) = PVE::RedisManager::Instances::_capture('/nonexistent/bin');
+    is($rc5, 127, '_capture: binario assente -> 127');
+
+    my ($rc6) = PVE::RedisManager::Instances::_capture(undef);
+    is($rc6, 127, '_capture: comando indefinito -> 127');
+}
+
 done_testing();

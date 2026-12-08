@@ -241,9 +241,22 @@ sub get_instance {
 
 # Esegue un comando senza shell. Restituisce ($rc, $stdout, $stderr).
 # Gli argomenti non vengono mai interpretati da una shell.
+# Esegue un comando senza shell. Restituisce ($rc, $stdout, $stderr).
+#
+# PERCHE' NON SI LEGGE SEQUENZIALMENTE:
+# leggere prima stdout fino a EOF e poi stderr provoca un DEADLOCK quando il
+# figlio riempie il buffer di stderr (64 KiB): il figlio si blocca in scrittura,
+# non chiude stdout, e il padre resta in attesa di EOF per sempre. Verificato
+# con un figlio che scrive 20.000 righe su stderr: la versione sequenziale
+# andava in timeout.
+# Qui si usa select() su entrambe le pipe, in modo non bloccante, con un
+# limite di tempo complessivo.
 sub _capture {
     my ($cmd, @args) = @_;
+    my %opt = (ref $args[-1] eq 'HASH') ? %{ pop @args } : ();
     return (127, '', 'comando assente') if !defined $cmd || $cmd eq '';
+    my $timeout = defined $opt{timeout} ? $opt{timeout} : 30;
+    my $env     = $opt{env} // {};     # variabili aggiuntive per il figlio
 
     pipe(my $r_out, my $w_out) or return (127, '', "pipe: $!");
     pipe(my $r_err, my $w_err) or do {
@@ -252,7 +265,10 @@ sub _capture {
     };
 
     my $pid = fork();
-    return (127, '', "fork: $!") if !defined $pid;
+    if (!defined $pid) {
+        close $_ for $r_out, $w_out, $r_err, $w_err;
+        return (127, '', "fork: $!");
+    }
 
     if ($pid == 0) {
         close $r_out;
@@ -261,6 +277,12 @@ sub _capture {
         open(STDERR, '>&', $w_err) or POSIX::_exit(127);
         close $w_out;
         close $w_err;
+        # Ambiente del solo figlio: qui passano i segreti (es. REDISCLI_AUTH)
+        # che non devono comparire negli argv ne' nel processo padre.
+        for my $k (keys %$env) {
+            if (defined $env->{$k}) { $ENV{$k} = $env->{$k} }
+            else                    { delete $ENV{$k} }
+        }
         { no warnings 'exec';
           exec { $cmd } ($cmd, @args); }
         POSIX::_exit(127);
@@ -268,15 +290,65 @@ sub _capture {
 
     close $w_out;
     close $w_err;
-    local $/ = undef;
-    my $out = <$r_out>;
-    my $err = <$r_err>;
+
+    my $out = '';
+    my $err = '';
+    my %fh = (fileno($r_out) => { fh => $r_out, buf => \$out, key => 'out' },
+              fileno($r_err) => { fh => $r_err, buf => \$err, key => 'err' });
+    my %open = %fh;
+    my $deadline = Time::HiRes::time() + $timeout;
+    my $timed_out = 0;
+
+    while (%open) {
+        my $left = $deadline - Time::HiRes::time();
+        if ($left <= 0) { $timed_out = 1; last }
+
+        my $rin = '';
+        for my $fd (keys %open) { vec($rin, $fd, 1) = 1 }
+        my $wait = $left > 0.5 ? 0.5 : $left;
+        my $n = select(my $rout = $rin, undef, undef, $wait);
+        next if !defined $n || $n <= 0;
+
+        for my $fd (keys %open) {
+            next if !vec($rout, $fd, 1);
+            my $res = sysread($open{$fd}{fh}, my $chunk, 65536);
+            if (!defined $res) {
+                next if $!{EINTR} || $!{EAGAIN};
+                delete $open{$fd};
+            } elsif ($res == 0) {
+                delete $open{$fd};
+            } else {
+                ${ $open{$fd}{buf} } .= $chunk;
+            }
+        }
+    }
+
     close $r_out;
     close $r_err;
+
+    # In caso di timeout il figlio viene terminato: meglio un errore esplicito
+    # che un blocco del demone.
+    if ($timed_out) {
+        kill('TERM', $pid);
+        my $grace = Time::HiRes::time() + 1;
+        while (Time::HiRes::time() < $grace) {
+            last if waitpid($pid, POSIX::WNOHANG()) != 0;
+            select(undef, undef, undef, 0.05);
+        }
+        kill('KILL', $pid);
+        waitpid($pid, 0);
+        return (124, $out, "timeout dopo ${timeout}s: $cmd");
+    }
+
     waitpid($pid, 0);
-    my $rc = $? >> 8;
-    $out = '' if !defined $out;
-    $err = '' if !defined $err;
+    my $status = $?;
+    # Propagazione dei segnali: un processo ucciso non e' un successo.
+    if ($status & 127) {
+        my $sig = $status & 127;
+        return (128 + $sig, $out, "terminato dal segnale $sig");
+    }
+    my $rc = $status >> 8;
+
     return ($rc, $out, $err);
 }
 
