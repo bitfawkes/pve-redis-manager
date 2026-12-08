@@ -1,8 +1,50 @@
 # Mappatura endpoint — prm/api.py → PVE::API2::Redis
 
-Route registrate: **86**
-Migrabili subito (dipendenze Perl presenti): **53**
-Bloccati da moduli mancanti: **33**
+Route registrate: **86** (87 decoratori; `/api/v1/` e la radice `/` coincidono)
+
+## Stato dipendenze Perl (aggiornato)
+
+| Modulo Python | Funzioni | Modulo Perl | Test | Stato |
+|---|---:|---|---:|---|
+| `acl.py` | 14 | `Acl.pm` | 42 | ✅ |
+| `auth.py` | 16 | `Auth.pm` | 48 | ⚠️ da ridurre (Decisione A) |
+| `backup.py` | 38 | `Backup.pm` | 135 | ✅ |
+| `caps.py` | 11 | `Caps.pm` | 14 | ✅ |
+| `change.py` | 16 | `Change.pm` | 45 | ✅ |
+| `diff.py` | 2 | `Diff.pm` | 31 | ✅ |
+| `directives.py` | 6 | `Directives.pm` | 10 | ✅ |
+| `fwstatus.py` | 18 | `FWStatus.pm` | 54 | ✅ |
+| `health.py` | 8 | `Health.pm` | 52* | ✅ |
+| `instances.py` | 44 | `Instances.pm` | 134 | ✅ |
+| `lock.py` | 1 | `Lock.pm` | (store) | ✅ |
+| `metrics.py` | 14 | `Metrics.pm` | 48 | ✅ |
+| `paths.py` | 2 | `Paths.pm` | (foundation) | ✅ |
+| `profiles.py` | 15 | `Profiles.pm` | 70 | ✅ |
+| `redisconf.py` | 2 | `RedisConf.pm` | 37 | ✅ |
+| `secrets.py` | 6 | `Secrets.pm` | (foundation) | ✅ |
+| `storage.py` | 1 | `Store.pm` | 32 | ✅ |
+| `updates.py` | 4 | `Updates.pm` | 52* | ✅ |
+| `validate.py` | 9 | `Validate.pm` | 31 | ✅ |
+| `workloads.py` | 21 | `Workloads.pm` | 45 | ✅ |
+
+`*` `Health` e `Updates` condividono `t/perl-updates-health-parity.t`.
+
+**Tutti i moduli di dominio sono migrati.** Restano non migrati solo:
+- `api.py` (95 funzioni, strato HTTP) → sostituito da `PVE::API2::Redis` + `PVE::Redis::Proxy`
+- `cli.py` (13 funzioni, entry point CLI) → sostituito da `bin/prm`
+
+## Blocchi rimossi
+
+Tutti i 33 endpoint precedentemente bloccati sono ora sbloccati:
+`Change.pm` (9), `Workloads.pm` (12), `Backup.pm` (10), `FWStatus.pm` (3).
+
+## Nota Decisione A (autenticazione)
+
+Gli endpoint `/auth/*` **non verranno migrati come autenticazione locale**.
+`/auth/login`, `/auth/users` (POST/DELETE/PUT) sono da rimuovere: PVE e'
+l'unico provider di identita'. `/auth/check` e `/auth/pve-sso` restano come
+verifica del ticket PVE. `Auth.pm` mantiene `verify_proxy`/`proxy_sign`
+per la compatibilita' con i token gia' emessi.
 
 | # | Metodo | Percorso | Funzione | Dipendenze | Bloccato da |
 |---|---|---|---|---|---|
