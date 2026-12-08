@@ -175,4 +175,17 @@ print(json.dumps({
     ok(scalar(@{ $perl->{os_level} }) == 2, 'due modifiche OS-level');
 }
 
+# --- _redis_cli: propagazione dell'esito -----------------------------------
+# Una porta chiusa NON deve restituire stringa vuota: il Python distingue il
+# guasto dal successo tramite returncode, e cosi' deve fare il Perl.
+{
+    my $out = PVE::RedisManager::Validate::_redis_cli(1, undef, 'PING');
+    is($out, undef, '_redis_cli: porta chiusa -> undef');
+
+    # Nessun test deve toccare Redis di produzione: si verifica solo che una
+    # porta non in ascolto fallisca in modo pulito.
+    my $out2 = PVE::RedisManager::Validate::_redis_cli(9, undef, 'PING');
+    is($out2, undef, '_redis_cli: porta discard -> undef');
+}
+
 done_testing();

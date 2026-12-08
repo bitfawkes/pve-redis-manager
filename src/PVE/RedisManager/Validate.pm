@@ -357,7 +357,13 @@ sub _redis_cli {
 
     # La password non viene mai passata sulla linea di comando: usa
     # REDISCLI_AUTH (stessa scelta del backend Python, marcatore S04).
-    local $ENV{REDISCLI_AUTH} = $password if defined $password;
+    # NOTA: 'local' deve essere incondizionato. Scrivere
+    #     local $ENV{X} = $v if defined $v;
+    # localizza la variabile solo quando la condizione e' vera; altrimenti il
+    # valore resta globale e puo' propagarsi ai processi successivi.
+    local $ENV{REDISCLI_AUTH};
+    $ENV{REDISCLI_AUTH} = $password if defined $password;
+
     my $pid = open(my $fh, '-|');
     return undef if !defined $pid;
     if (!$pid) {
@@ -369,6 +375,11 @@ sub _redis_cli {
     local $/ = undef;
     my $out = <$fh>;
     close($fh);
+    # Propagazione dell'esito, come fa il Python (returncode != 0 -> guasto).
+    # Senza questo controllo un 'PING' verso una porta chiusa restituiva ''
+    # indistinguibile da un successo.
+    my $rc = $? >> 8;
+    return undef if $rc != 0;
     return defined $out ? $out : undef;
 }
 
