@@ -2,6 +2,63 @@
 
 Tutte le modifiche rilevanti di Proxmox Redis Integration.
 
+## [1.4.1] - 2026-12-08
+
+Release di correzione: integrazione WebGUI resa non distruttiva e compatibile
+con pve-ram-manager, test isolati dalla produzione, installazione ripristinata.
+
+### Corretto
+
+- **Patch di `API2.pm` non distruttiva.** La versione precedente ricostruiva il
+  file troncando tutto ciò che seguiva l'ancora `plugins`: su un nodo con
+  pve-ram-manager installato veniva rimossa la registrazione
+  `PVE::API2::RAMManager` lasciando un `register_method` senza il relativo
+  `use`, con il modulo non più compilabile. Ora la patch aggiunge soltanto la
+  riga `use` (in ordine alfabetico) e il blocco `register_method` prima di
+  `Pool`, senza rimuovere nulla. Idempotente.
+- **Menu del nodo: convivenza con RAM Manager.** `pve-redis.js` sostituiva
+  `PVE.node.Config.prototype.insertNodes` a load-time, mentre
+  pve-rammanager-menu.js lo installa in `Ext.onReady`: la scheda Redis veniva
+  sovrascritta e non compariva. Ora l'hook è installato in `Ext.onReady` con
+  chain non distruttivo sul metodo precedente. Verificato nel browser: le voci
+  «Redis» e «RAM Manager» compaiono entrambe.
+- **Test che modificavano la produzione.** `test_readonly_modes.sh` invocava
+  `uninstall.sh` senza redirigere `PRM_PVE_MANAGER_DIR` e `PRM_PVE_PERL_DIR`,
+  rimuovendo `pve-redis.js` e il tag dal tpl del nodo. Corretto.
+- **Reload di `pveproxy` non richiesti.** `uninstall.sh` e il rollback di
+  `install.sh` ricaricavano `pveproxy` anche in sandbox, ignorando
+  `MANAGE_SERVICES`. Ora il reload avviene solo con servizi gestiti e percorsi
+  di sistema.
+- **`.gitignore`.** Esclusi `venv/`, `prm/`, `bin/`, `share/`, `etc/`,
+  `requirements.txt`: l'installazione runtime non viene più versionata (in
+  particolare le chiavi in `etc/`).
+
+### Installazione
+
+```bash
+cd /root/pve-redis-manager
+sudo ./install.sh
+sudo systemctl restart pve-redis-manager
+sudo systemctl reload pveproxy        # UNA sola volta
+```
+
+### Aggiornamento da 1.4.0
+
+```bash
+sudo ./upgrade.sh
+```
+
+### Rollback
+
+`./uninstall.sh` rimuove solo l'integrazione e conserva configurazioni e dati
+delle istanze Redis. I backup pre-aggiornamento sono in `var/upgrade-backups/`.
+
+### Test
+
+40 ok, 0 ko (suite completa). 88 ok, 0 ko (release isolata 1.4.0). 18 ok, 0 ko
+(read-only). Verificati inoltre: integrazione WebGUI in tema chiaro e scuro,
+contrasto WCAG AA (minimo 6.26:1), istanza `koinium` visibile e gestita.
+
 ## [1.4.0] - 2026-12-05
 
 Prima release pubblica stabile dell'integrazione Redis nativa per Proxmox VE.
