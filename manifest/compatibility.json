@@ -1,6 +1,6 @@
 {
   "integration": "pve-redis-integration",
-  "integration_version": "1.4.0",
+  "integration_version": "1.4.1",
   "tested": [
     {
       "pve_manager": "9.3.1",
