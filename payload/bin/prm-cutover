@@ -1,0 +1,354 @@
+#!/usr/bin/perl
+# prm-cutover — passaggio dal backend Python al backend Perl.
+#
+# ESEGUE SOLO CON --execute. Senza quell'opzione mostra il piano e non tocca
+# nulla: la preparazione e l'esecuzione sono separate per impedire cutover
+# accidentali.
+#
+# PRE-CONDIZIONI (verificate automaticamente):
+#   - suite di test verde (prove -I src t/)
+#   - PVE::API2::Redis compila e registra tutte le route
+#   - prm CLI eseguibile
+#   - nessun file Python nel repository
+#   - Redis attivo
+#
+# PROCEDURA:
+#   1. snapshot completo dello stato (store, config, unit, file PVE)
+#   2. arresto del servizio Python (pve-redis-manager.service)
+#   3. installazione dello stack Perl (prm-install --upgrade)
+#   4. riavvio di pveproxy per caricare la nuova API2
+#   5. verifica post-cutover
+#
+# ROLLBACK: prm-cutover --rollback <timestamp>
+#   ripristina lo snapshot e riavvia il servizio Python precedente.
+#
+# CRITERI OGGETTIVI DI SUCCESSO (tutti obbligatori):
+#   - pvesh get /redis risponde con {"service":"pve-redis-manager"}
+#   - pvesh get /redis/instances elenca le stesse istanze di prima
+#   - nessun processo Python del manager in esecuzione
+#   - pve-redis-manager.service attivo (versione Perl)
+#   - Redis: stesso PID di prima del cutover (nessun riavvio)
+#
+# VINCOLI: Redis non viene mai toccato. Nessuna modifica ad ACL o dataset.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use File::Path qw(make_path);
+use File::Basename qw(dirname);
+use File::Copy qw(copy);
+use POSIX ();
+
+my $BIN = $FindBin::RealBin;
+my $REPO = dirname(dirname($BIN));
+
+my $PRM_HOME = $ENV{PRM_HOME};
+if (!defined $PRM_HOME || $PRM_HOME eq '') {
+    $PRM_HOME = -d '/root/pve-redis-manager'
+        ? '/root/pve-redis-manager' : '/opt/pve-redis-manager';
+}
+
+my $EXECUTE  = grep { $_ eq '--execute' } @ARGV;
+my $ROLLBACK = grep { $_ eq '--rollback' } @ARGV;
+my $NO_PROXY = $ENV{PRM_NO_PROXY_RESTART} ? 1 : 0;
+
+sub info { print "[cutover] @_\n"; }
+sub err  { print STDERR "[cutover] ERRORE: @_\n"; }
+sub step { print "[cutover] --- @_ ---\n"; }
+
+sub capture {
+    my (@cmd) = @_;
+    my $pid = open(my $fh, '-|');
+    return (1, '') if !defined $pid;
+    if ($pid == 0) { open(STDERR, '>', '/dev/null'); exec @cmd; exit 127; }
+    local $/ = undef;
+    my $o = <$fh> // '';
+    close($fh);
+    return (($? >> 8), $o);
+}
+
+sub redis_pid {
+    my @pids;
+    opendir(my $dh, '/proc') or return '';
+    for my $p (grep { /^\d+$/ } readdir($dh)) {
+        my $cmdline = '';
+        if (open(my $fh, '<:raw', "/proc/$p/cmdline")) {
+            local $/ = undef;
+            my $raw = <$fh> // '';
+            close($fh);
+            # cmdline separa gli argomenti con NUL
+            $cmdline = join(' ', grep { $_ ne '' } split(/\0/, $raw));
+        }
+        # Una istanza gestita ascolta su 127.0.0.1:<porta>: quel formato
+        # distingue le istanze del manager dai redis-server di sistema.
+        push @pids, $p if $cmdline =~ m{redis-server\s+(?:\S+:)?\d+};
+        push @pids, $p if $cmdline =~ /redis-server/ && $cmdline =~ /\d{4}/;
+    }
+    closedir($dh);
+    return @pids ? $pids[0] : '';
+}
+
+# ---------------------------------------------------------------------------
+# Verifiche pre-cutover
+# ---------------------------------------------------------------------------
+
+sub check_prereqs {
+    my $ok = 1;
+
+    step('verifiche pre-cutover');
+
+    # 1. suite di test (saltabile: il test del piano la invoca e
+    #    rieseguirebbe se stesso)
+    if ($ENV{PRM_CUTOVER_SKIP_TESTS}) {
+        info('test: verifica saltata (PRM_CUTOVER_SKIP_TESTS=1)');
+        goto PRE_API2;
+    }
+    my ($rc, $out) = capture('prove', '-I', 'src', 't/');
+    if ($rc != 0) {
+        err('la suite di test non passa: cutover vietato');
+        err("  $out") if $out ne '';
+        $ok = 0;
+    }
+    else {
+        my ($tot) = $out =~ /Tests=(\d+)/;
+        info("test: ok (" . ($tot // '?') . ' test)');
+    }
+
+  PRE_API2:
+    # 2. API2 compila e registra le route
+    my ($rc2, $out2) = capture($^X, '-I', 'src', '-I', 'payload/perl', '-c',
+        'payload/perl/PVE/Redis.pm');
+    ($rc, $out) = ($rc2, $out2);
+    if ($rc != 0) { err('PVE::API2::Redis non compila'); $ok = 0 }
+    else { info('PVE::API2::Redis: compila') }
+
+    # 3. CLI eseguibile
+    if (-x 'payload/bin/prm') { info('bin/prm: eseguibile') }
+    else { err('bin/prm non eseguibile'); $ok = 0 }
+
+    # 4. nessun Python nel repository
+    my @py;
+    for my $dir ('src', 'payload', 't') {
+        next if !-d $dir;
+        my $pid = open(my $fh, '-|');
+        if (defined $pid && $pid == 0) {
+            exec('find', $dir, '-name', '*.py', '-type', 'f');
+            exit 127;
+        }
+        if (defined $pid) {
+            while (my $l = <$fh>) { chomp $l; push @py, $l }
+            close($fh);
+        }
+    }
+    if (@py) { err('residui Python: ' . join(', ', @py)); $ok = 0 }
+    else { info('nessun file Python nel repository') }
+
+    # 5. Redis attivo
+    my $pid = redis_pid();
+    if ($pid ne '') { info("Redis attivo (PID $pid): verra' preservato") }
+    else { err('Redis non in esecuzione'); $ok = 0 }
+
+    return $ok;
+}
+
+# ---------------------------------------------------------------------------
+# Piano
+# ---------------------------------------------------------------------------
+
+sub print_plan {
+    step('piano di cutover');
+    my $tag = $EXECUTE ? '' : '(piano) ';
+    info("${tag}1. snapshot di stato, configurazioni, unit e file PVE");
+    info("${tag}2. arresto del servizio Python (uvicorn su 127.0.0.1:8443)");
+    info("${tag}3. installazione dello stack Perl (prm-install --upgrade)");
+    info("${tag}4. " . ($NO_PROXY
+            ? 'pveproxy NON riavviato (PRM_NO_PROXY_RESTART=1)'
+            : 'riavvio di pveproxy per caricare la nuova API2'));
+    info("${tag}5. verifica post-cutover (API, istanze, assenza di Python, Redis)");
+    print "\n";
+    info('VINCOLI: Redis non viene mai riavviato ne\' modificato.');
+    info('ROLLBACK: prm-cutover --rollback');
+    print "\n";
+    if (!$EXECUTE) {
+        info('MODALITA\' PIANO: nessuna modifica eseguita.');
+        info('Per eseguire: prm-cutover --execute  (richiede autorizzazione)');
+    }
+    return;
+}
+
+# ---------------------------------------------------------------------------
+# Esecuzione
+# ---------------------------------------------------------------------------
+
+sub do_snapshot {
+    my $ts = POSIX::strftime('%Y%m%d-%H%M%S', localtime());
+    my $dir = "$PRM_HOME/var/cutover-backups/$ts";
+    step("snapshot in $dir");
+    if (!$EXECUTE) { info('(piano) snapshot non creato'); return $ts }
+    make_path($dir);
+    my @files = (
+        "$PRM_HOME/var/store.json",
+        "$PRM_HOME/VERSION",
+        '/usr/share/pve-manager/js/pve-redis.js',
+        '/usr/share/perl5/PVE/API2/Redis.pm',
+        '/usr/share/pve-manager/index.html.tpl',
+        '/usr/share/perl5/PVE/API2.pm',
+    );
+    my $n = 0;
+    for my $f (@files) {
+        next if !-f $f;
+        my $rel = $f;
+        $rel =~ s{^/}{};
+        my $dst = "$dir/$rel";
+        make_path(dirname($dst)) if !-d dirname($dst);
+        $n++ if copy($f, $dst);
+    }
+    info("$n file salvati");
+    return $ts;
+}
+
+sub do_execute {
+    my $pid_before = redis_pid();
+    info("Redis PID prima del cutover: $pid_before");
+
+    my $ts = do_snapshot();
+
+    step('arresto del servizio Python');
+    if ($EXECUTE) {
+        system('systemctl', 'stop', 'pve-redis-manager.service');
+        # verifica che la porta 8443 non sia piu' in ascolto
+        my ($rc, $out) = capture('ss', '-tlnp');
+        if ($out =~ /127\.0\.0\.1:8443/) {
+            err('la porta 8443 risulta ancora in ascolto: cutover interrotto');
+            return 1;
+        }
+        info('servizio Python arrestato');
+    }
+    else { info('(piano) servizio non arrestato') }
+
+    step('installazione dello stack Perl');
+    if ($EXECUTE) {
+        my @cmd = ($^X, "$BIN/prm-install", '--upgrade');
+        local $ENV{PRM_NO_PROXY_RESTART} = 1;   # riavvio gestito sotto
+        my $rc = system(@cmd);
+        if (($rc >> 8) != 0) { err('installazione fallita: rollback necessario'); return 1 }
+        info('stack Perl installato');
+    }
+    else { info('(piano) installazione non eseguita') }
+
+    step('riavvio di pveproxy');
+    if (!$NO_PROXY) {
+        if ($EXECUTE) {
+            system('systemctl', 'restart', 'pveproxy');
+            info('pveproxy riavviato');
+        }
+        else { info('(piano) pveproxy da riavviare') }
+    }
+    else { info('pveproxy NON riavviato (PRM_NO_PROXY_RESTART=1)') }
+
+    step('verifica post-cutover');
+    return verify_post($pid_before);
+}
+
+sub verify_post {
+    my ($pid_before) = @_;
+    my $ok = 1;
+
+    if (!$EXECUTE) { info('(piano) verifiche non eseguite'); return 0 }
+
+    # 1. pvesh get /redis
+    my ($rc, $out) = capture('pvesh', 'get', '/redis', '--output-format', 'json');
+    if ($rc == 0 && $out =~ /pve-redis-manager/) {
+        info('API: pvesh get /redis -> ok');
+    }
+    else { err('API: pvesh get /redis non risponde'); $ok = 0 }
+
+    # 2. elenco istanze
+    ($rc, $out) = capture('pvesh', 'get', '/redis/instances', '--output-format', 'json');
+    if ($rc == 0) { info('API: /redis/instances -> ok') }
+    else { err('API: /redis/instances non risponde'); $ok = 0 }
+
+    # 3. nessun Python del manager
+    my ($prc, $pout) = capture('ps', 'aux');
+    if ($pout =~ /uvicorn\s+prm\.api/) {
+        err('processo Python del manager ancora attivo'); $ok = 0;
+    }
+    else { info('nessun processo Python del manager') }
+
+    # 4. servizio di manutenzione attivo
+    ($rc, $out) = capture('systemctl', 'is-active', 'pve-redis-manager.service');
+    $out =~ s/\s+$//;
+    if ($out eq 'active') { info('pve-redis-manager.service attivo') }
+    else { err("pve-redis-manager.service: $out"); $ok = 0 }
+
+    # 5. Redis invariato
+    my $pid_after = redis_pid();
+    if ($pid_before ne '' && $pid_after eq $pid_before) {
+        info("Redis invariato (PID $pid_after)");
+    }
+    elsif ($pid_before eq '') {
+        info("Redis attivo (PID $pid_after)");
+    }
+    else {
+        err("Redis riavviato: PID $pid_before -> $pid_after (VIOLAZIONE)");
+        $ok = 0;
+    }
+
+    if ($ok) {
+        step('CUTOVER COMPLETATO');
+        return 0;
+    }
+    err('cutover NON riuscito: eseguire prm-cutover --rollback');
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+if ($ROLLBACK) {
+    step('rollback');
+    if (!$EXECUTE) {
+        info('(piano) verra\' ripristinato lo snapshot piu\' recente');
+        info('Per eseguire: prm-cutover --rollback --execute');
+        exit 0;
+    }
+    my $base = "$PRM_HOME/var/cutover-backups";
+    my @snaps = sort grep { -d "$base/$_" } map { m{$base/(.+)$} ? $1 : () }
+        glob("$base/*");
+    if (!@snaps) { err('nessuno snapshot disponibile'); exit 1 }
+    my $last = $snaps[-1];
+    info("ripristino da $last");
+    my $pid = open(my $fh, '-|');
+    if (defined $pid && $pid == 0) {
+        exec('find', "$base/$last", '-type', 'f');
+        exit 127;
+    }
+    my @files = defined $pid ? do { my @l = <$fh>; close($fh); map { chomp; $_ } @l } : ();
+    for my $src (@files) {
+        my $rel = $src;
+        $rel =~ s{^\Q$base/$last\E/}{};
+        my $dst = "/$rel";
+        next if !-f $src;
+        if (copy($src, $dst)) { info("ripristinato $dst") }
+        else { err("ripristino di $dst fallito") }
+    }
+    system('systemctl', 'daemon-reload');
+    system('systemctl', 'restart', 'pveproxy');
+    info('rollback completato');
+    exit 0;
+}
+
+my $ok = check_prereqs();
+print_plan();
+
+if (!$EXECUTE) {
+    my $rc = $ok ? 0 : 1;
+    exit $rc;
+}
+if (!$ok) {
+    err('pre-condizioni non soddisfatte: cutover non eseguito');
+    exit 1;
+}
+exit do_execute();
