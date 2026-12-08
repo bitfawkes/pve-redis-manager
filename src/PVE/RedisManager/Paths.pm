@@ -47,18 +47,20 @@ sub _project_root {
     return defined $abs ? $abs : $f;
 }
 
-my $HOME = prm_home();
-
-sub home       { return $HOME }
-sub var_dir    { return "$HOME/var" }
-sub etc_dir    { return "$HOME/etc" }
-sub store_file { return "$HOME/var/store.json" }
-sub secret_key { return "$HOME/etc/secret.key" }
-sub caps_dir   { return "$HOME/var/caps" }
-sub history_dir { return "$HOME/var/history" }
-sub tmp_dir    { return "$HOME/var/tmp" }
-sub log_dir    { return "$HOME/var/log" }
-sub lock_dir   { return "$HOME/var/locks" }
+# NOTA: la radice NON viene memorizzata all'import. Un valore fisso rendeva
+# impossibile isolare i test dopo il caricamento del modulo (PRM_HOME
+# impostata a posteriori non aveva effetto) e rischiava di far scrivere i
+# test sulla directory reale. Il calcolo e' identico, ma ripetuto.
+sub home       { return prm_home() }
+sub var_dir    { return home() . "/var" }
+sub etc_dir    { return home() . "/etc" }
+sub store_file { return home() . "/var/store.json" }
+sub secret_key { return home() . "/etc/secret.key" }
+sub caps_dir   { return home() . "/var/caps" }
+sub history_dir { return home() . "/var/history" }
+sub tmp_dir    { return home() . "/var/tmp" }
+sub log_dir    { return home() . "/var/log" }
+sub lock_dir   { return home() . "/var/locks" }
 
 # ---------------------------------------------------------------------------
 # Percorsi di sistema per le istanze Redis gestite
@@ -104,8 +106,8 @@ sub default_redis_port_base { return 6379 }
 sub default_redis_bind      { return '127.0.0.1' }
 
 # Backup
-sub backup_dir            { return "$HOME/var/backups" }
-sub last_backup_file      { return "$HOME/var/LAST_BACKUP" }
+sub backup_dir            { return "" . home() . "/var/backups" }
+sub last_backup_file      { return "" . home() . "/var/LAST_BACKUP" }
 sub backup_timer_prefix   { return unit_prefix() . 'backup-' }
 
 # ---------------------------------------------------------------------------
