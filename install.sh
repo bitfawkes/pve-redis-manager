@@ -283,8 +283,13 @@ rollback() {
         cp -a "$PRM_HOME/var/pve-ui/API2.pm.orig" "$PVE_PERL_DIR/API2.pm"
         info "rollback: API2.pm ripristinato"
     fi
-    systemctl daemon-reload
-    systemctl try-reload-or-restart pveproxy 2>/dev/null || true
+    # Il daemon-reload e il reload di pveproxy hanno senso solo se i servizi
+    # di questo nodo sono gestiti: in sandbox (MANAGE_SERVICES=0) non si deve
+    # toccare la WebGUI di produzione.
+    if [ "$MANAGE_SERVICES" = 1 ]; then
+        systemctl daemon-reload
+        systemctl try-reload-or-restart pveproxy 2>/dev/null || true
+    fi
     info "rollback completato. I dati Redis NON sono stati toccati."
 }
 trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$PRM_DRYRUN" = "0" ] \

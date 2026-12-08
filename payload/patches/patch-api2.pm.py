@@ -1,19 +1,38 @@
 #!/usr/bin/env python3
 """Patch deterministico e idempotente di /usr/share/perl5/PVE/API2.pm.
 
-Applica SOLO le due modifiche dell'integrazione:
-  1. 'use PVE::API2::Redis;' dopo la sezione 'use PVE::API2::Plugins;'
-  2. registrazione della route 'redis' con fragmentDelimiter => '' subito
-     dopo il blocco 'path => plugins'.
+Aggiunge la registrazione del proxy Redis senza MAI rimuovere o riscrivere
+registrazioni esistenti. Questo e' il punto critico della convivenza con
+pve-ram-manager: una versione precedente ricostruiva il file troncando tutto
+cio' che seguiva l'ancora "plugins", cancellando la registrazione di
+PVE::API2::RAMManager e lasciando un modulo non compilabile.
 
-Se le ancore non esistono la patch NON viene applicata (incompatibilità) e il
-processo termina con codice 2. Entrambe le sezioni vengono ricostruite in modo
-deterministico, quindi rieseguire la patch è sicuro (idempotente).
+Strategia (solo aggiunte, mai sostituzioni):
+  1. se manca "use PVE::API2::Redis;", la si inserisce in ordine alfabetico
+     fra le altre "use PVE::API2::*";
+  2. se manca il register_method per PVE::API2::Redis, lo si aggiunge prima
+     della registrazione di PVE::API2::Pool (o in coda se Pool non esiste).
+
+Ogni altro contenuto del file resta intatto. Se le ancore mancano la patch
+non viene applicata e il processo esce con codice 2.
 
 Uso: patch-api2.pm.py <API2.pm> [file-backup]
 """
+import os
+import re
 import shutil
 import sys
+
+USE_LINE = "use PVE::API2::Redis;\n"
+
+REDIS_BLOCK = (
+    '__PACKAGE__->register_method({\n'
+    '    subclass => "PVE::API2::Redis",\n'
+    "    path => 'redis',\n"
+    "    # l'intera URI residua (anche annidata) va al proxy\n"
+    "    fragmentDelimiter => '',\n"
+    "});\n\n"
+)
 
 
 def main():
@@ -27,38 +46,49 @@ def main():
     with open(api2, "r", encoding="utf-8") as f:
         original = f.read()
 
-    # --- sezione use: ricostruzione deterministica (idempotente) ---
-    start = 'use PVE::API2::Plugins;\n'
-    end = 'use PVE::API2::Pool;\n'
-    if start not in original or end not in original:
-        print("INCOMPATIBILE: sezione use non trovata in API2.pm",
-              file=sys.stderr)
-        return 2
-    content = original[:original.index(start) + len(start)]
-    content += '\nuse PVE::API2::Redis;\n'
-    content += original[original.index(end):]
+    content = original
 
-    # --- sezione registrazioni: ricostruzione deterministica ---
-    anchor = "    path => 'plugins',\n});\n"
-    pool = '__PACKAGE__->register_method({\n    subclass => "PVE::API2::Pool",'
-    if anchor not in content or pool not in content:
-        print("INCOMPATIBILE: blocchi di registrazione non trovati in API2.pm",
-              file=sys.stderr)
-        return 2
-    content = content[:content.index(anchor) + len(anchor)]
-    content += ('\n__PACKAGE__->register_method({\n'
-                '    subclass => "PVE::API2::Redis",\n'
-                "    path => 'redis',\n"
-                "    # l'intera URI residua (anche annidata) va al proxy\n"
-                "    fragmentDelimiter => '',\n"
-                '});\n')
-    content += original[original.index(pool):]
+    if USE_LINE not in content:
+        uses = list(re.finditer(r"^use PVE::API2::[A-Za-z0-9_:]+;\n",
+                                content, re.MULTILINE))
+        if not uses:
+            print("INCOMPATIBILE: nessuna riga 'use PVE::API2::*' in API2.pm",
+                  file=sys.stderr)
+            return 2
+
+        pos = None
+        for m in uses:
+            name = m.group(0).strip().rstrip(";").split("::")[-1]
+            if name > "Redis":
+                pos = m.start()
+                break
+        if pos is None:
+            pos = uses[-1].end()
+
+        content = content[:pos] + USE_LINE + content[pos:]
+
+    if 'subclass => "PVE::API2::Redis"' not in content:
+        m_pool = re.search(r'__PACKAGE__->register_method\(\{\n'
+                           r'    subclass => "PVE::API2::Pool",',
+                           content)
+        if m_pool:
+            pos = m_pool.start()
+        else:
+            regs = list(re.finditer(
+                r"__PACKAGE__->register_method\(\{[^}]*\}\);\n", content))
+            if not regs:
+                print("INCOMPATIBILE: nessuna register_method in API2.pm",
+                      file=sys.stderr)
+                return 2
+            pos = regs[-1].end()
+
+        content = content[:pos] + REDIS_BLOCK + content[pos:]
 
     if content == original:
         print("already patched")
         return 0
 
-    if backup and not __import__("os").path.isfile(backup):
+    if backup and not os.path.isfile(backup):
         shutil.copy2(api2, backup)
         print(f"backup originale: {backup}")
 

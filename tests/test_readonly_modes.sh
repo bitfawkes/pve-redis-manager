@@ -190,8 +190,14 @@ en_before="$(systemctl is-enabled pve-redis-manager.service 2>/dev/null || echo 
 SAB2="$(mktemp -d /var/lib/prm-svc-sab.XXXXXX)"
 mkdir -p "$SAB2/units" "$SAB2/etc" "$SAB2/var" "$SAB2/run" "$SAB2/log"
 printf 'pve-redis-manager.service (sandbox)\n' > "$SAB2/units/pve-redis-manager.service"
+# F-011: anche i path PVE vanno rediretti. Senza PRM_PVE_MANAGER_DIR e
+# PRM_PVE_PERL_DIR l'uninstaller userebbe /usr/share/pve-manager e
+# /usr/share/perl5/PVE REALI, rimuovendo pve-redis.js e il tag dal tpl del
+# nodo in produzione durante un semplice test.
+mkdir -p "$SAB2/pm" "$SAB2/perl/PVE"
 env PRM_HOME="$SAB2/home" PRM_SYSTEMD_DIR="$SAB2/units" \
     PRM_SYS_CONF_DIR="$SAB2/etc" PRM_DATA_DIR="$SAB2/var" \
+    PRM_PVE_MANAGER_DIR="$SAB2/pm" PRM_PVE_PERL_DIR="$SAB2/perl/PVE" \
     PRM_RUN_DIR="$SAB2/run" PRM_LOG_DIR="$SAB2/log" \
     PRM_TEST_SKIP_APT=1 PRM_TEST_SKIP_UNITS=1 PRM_SKIP_PVE_CHECKS=1 \
     bash "$REPO/uninstall.sh" >/dev/null 2>&1 || true

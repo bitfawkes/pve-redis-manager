@@ -11,3 +11,12 @@ __pycache__/
 
 # Stato runtime (store, metriche, lock): mai versionato
 /var/
+
+# Installazione runtime: questi file sono prodotti da install.sh a partire da
+# payload/. Non vanno versionati (in particolare il venv e le chiavi).
+/venv/
+/prm/
+/bin/
+/share/
+/etc/
+/requirements.txt

@@ -171,8 +171,20 @@ else
 fi
 
 # 5. pveproxy
-systemctl try-reload-or-restart pveproxy 2>/dev/null || systemctl restart pveproxy
-info "pveproxy riavviato"
+#
+# Il reload serve solo quando i file PVE sono stati davvero toccati su questo
+# nodo. In una sandbox di test (percorsi rediretti, MANAGE_SERVICES=0) NON va
+# eseguito: un reload non richiesto della WebGUI di produzione non ha alcun
+# senso e, ripetuto, e' proprio la sequenza che in passato ha declassato
+# pveproxy.service.
+if [ "$MANAGE_SERVICES" = 1 ] \
+    && [ "$PVE_MANAGER_DIR" = "/usr/share/pve-manager" ] \
+    && [ "$PVE_PERL_DIR" = "/usr/share/perl5/PVE" ]; then
+    systemctl try-reload-or-restart pveproxy 2>/dev/null || true
+    info "pveproxy ricaricato"
+else
+    info "pveproxy NON ricaricato (sandbox o servizi non gestiti)"
+fi
 
 # 6. codice del manager
 if [ "$MODE" = "--purge" ]; then
