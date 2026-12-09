@@ -209,8 +209,20 @@ sub parse {
 
 sub load {
     my ($class, $path) = @_;
-    open(my $fh, '<:encoding(UTF-8)', $path)
+    # NIENTE layer :encoding.
+    # pveproxy esegue l'API con -T (taint mode) e come www-data. Il layer
+    # :encoding carica Encode a runtime con un 'require' che coinvolge il
+    # percorso del file appena aperto, e sotto -T questo provoca:
+    #   Insecure dependency in require while running with -T switch
+    # Il risultato era che OGNI lettura della configurazione falliva dentro
+    # pveproxy: requirepass non veniva letto, redis-cli partiva senza
+    # autenticazione, INFO restituiva solo "NOAUTH" e quindi TUTTI i campi
+    # live (uptime, clients, keys, memory) arrivavano a null nella WebGUI.
+    # I file di configurazione Redis sono ASCII/UTF-8 gia' validi come byte:
+    # una lettura binaria e' equivalente e non tocca Encode.
+    open(my $fh, '<', $path)
         or die "impossibile leggere $path: $!\n";
+    binmode($fh);
     local $/ = undef;
     my $text = <$fh>;
     close($fh);
@@ -395,8 +407,12 @@ sub save {
     my ($self, $path) = @_;
     $path = $self->{path} if !defined $path;
     die "nessun percorso di salvataggio\n" if !$path;
-    open(my $fh, '>:encoding(UTF-8)', $path)
+    # Stesso motivo di load(): il layer :encoding esegue un require che sotto
+    # il taint mode di pveproxy fallisce ("Insecure dependency in require").
+    # La scrittura sarebbe quindi impossibile dalla GUI.
+    open(my $fh, '>', $path)
         or die "impossibile scrivere $path: $!\n";
+    binmode($fh);
     print {$fh} $self->text();
     close($fh) or die "chiusura $path fallita: $!\n";
     return 1;
