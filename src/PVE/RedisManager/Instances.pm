@@ -1505,6 +1505,42 @@ sub write_unit {
     my ($name, $unit_path, $binary, $conf_path, $user, $data_dir, $log_dir,
         $run_dir, $resources) = @_;
     my %res = $resources ? %$resources : ();
+
+    # DIFESA IN PROFONDITA' SULL'UNIT SYSTEMD
+    # ---------------------------------------
+    # I valori delle risorse vengono interpolati nel testo della unit
+    # ("MemoryMax=$res{memory_max}"). _validate_resources() li controlla a
+    # monte, ma write_unit e' una funzione pubblica chiamata da piu' punti e
+    # il file prodotto finisce in /etc/systemd/system, dove una riga in piu'
+    # significa una direttiva in piu' (es. un ExecStartPre arbitrario).
+    # Qui si impone la stessa forma, cosi' la garanzia non dipende dal fatto
+    # che ogni chiamante si ricordi di validare.
+    my %unit_check = (
+        memory_max => qr/\A[1-9][0-9]*(?:[KMGTP]|[KMG]i)?B?\z/,
+        cpu_quota  => qr/\A[1-9][0-9]{0,3}\z/,
+        io_weight  => qr/\A[1-9][0-9]{0,4}\z/,
+    );
+    for my $k (sort keys %unit_check) {
+        next if !defined $res{$k} || $res{$k} eq '';
+        next if !ref $res{$k} && "$res{$k}" =~ $unit_check{$k};
+        (my $shown = "$res{$k}") =~ s/([^\x20-\x7e])/sprintf("\\x%02x",ord($1))/ge;
+        _err("risorsa '$k' non valida per la unit systemd: [$shown]");
+    }
+
+    # Anche i percorsi finiscono nel testo della unit (ExecStart, ReadWritePaths,
+    # User/Group). Un a capo in uno di questi valori aggiungerebbe una
+    # direttiva. Non sono mai legittimi caratteri fuori da [A-Za-z0-9_./-]
+    # in un percorso POSIX, in un nome utente o in un nome di istanza.
+    for my $pv ([binary => $binary], [conf_path => $conf_path],
+                [user => $user], [data_dir => $data_dir],
+                [log_dir => $log_dir], [run_dir => $run_dir]) {
+        my ($label, $v) = @$pv;
+        next if !defined $v;
+        next if "$v" =~ m{\A[A-Za-z0-9_./-]+\z};
+        (my $shown = "$v") =~ s/([^\x20-\x7e])/sprintf("\\x%02x",ord($1))/ge;
+        _err("valore '$label' non valido per la unit systemd: [$shown]");
+    }
+
     my $unit = _fill(unit_template(), {
         NAME      => $name,
         USER      => $user,
