@@ -963,11 +963,18 @@ Ext.define('PVE.redis.InstancesGrid', {
                     i.ops = m.ops;
                     i.keys = m.keys;
                 });
-                me.getStore().loadData(list);
+                // reload() e' invocata anche dall'auto-refresh: se nel
+                // frattempo la card e' stata distrutta lo store non esiste
+                // piu' e si otterrebbe "Cannot read properties of null
+                // (reading 'loadData')".
+                if (me.destroyed) { return list; }
+                var store = me.getStore();
+                if (!store) { return list; }
+                store.loadData(list);
                 PVE.redis.API.bus.fireEvent('instancesloaded', me, list);
                 if (selName) {
-                    var r = me.getStore().findRecord('name', selName, 0,
-                                                     false, true, true);
+                    var r = store.findRecord('name', selName, 0,
+                                             false, true, true);
                     if (r) { me.setSelection(r); }
                 }
                 return list;
@@ -2918,7 +2925,8 @@ Ext.define('PVE.redis.CardProfiles', {
                                 rows.push({ directive: x.name, a: x.a,
                                             b: x.b });
                             });
-                            g.getStore().loadData(rows);
+                            var st = g.getStore();
+                            if (st) { st.loadData(rows); }
                         }).catch(function(e) {
                             Ext.Msg.alert(gettext('Errore'), e.message);
                         });
@@ -3933,22 +3941,36 @@ Ext.define('PVE.redis.CardBackup', {
         me.reloadInstances();
     },
 
+    // NOTA: reloadInstances e reloadBackups sono agganciati all'event bus
+    // (refresh / instanceschanged) e possono essere invocati anche dopo che la
+    // card e' stata distrutta. Le griglie vengono create in initComponent, ma
+    // Ext azzera i riferimenti alla distruzione: senza queste guardie si
+    // otteneva "Cannot read properties of null (reading 'loadData')".
     selectedInst: function() {
+        if (this.destroyed || !this.instGrid || this.instGrid.destroyed) {
+            return null;
+        }
         return this.instGrid.getSelection()[0] || null;
     },
 
     selectedBk: function() {
+        if (this.destroyed || !this.bkGrid || this.bkGrid.destroyed) {
+            return null;
+        }
         return this.bkGrid.getSelection()[0] || null;
     },
 
     reloadInstances: function() {
         var me = this;
         return PVE.redis.API.q('/instances').then(function(list) {
-            me.instGrid.getStore().loadData(list || []);
+            if (me.destroyed || !me.instGrid || me.instGrid.destroyed) {
+                return;
+            }
+            var store = me.instGrid.getStore();
+            if (store) { store.loadData(list || []); }
             if (me.instGrid.getSelection().length === 0 &&
-                me.instGrid.getStore().getCount() > 0) {
-                me.instGrid.setSelection(
-                    me.instGrid.getStore().getAt(0));
+                store && store.getCount() > 0) {
+                me.instGrid.setSelection(store.getAt(0));
             }
             me.reloadBackups();
         }).catch(function() {});
@@ -3956,15 +3978,23 @@ Ext.define('PVE.redis.CardBackup', {
 
     reloadBackups: function() {
         var me = this;
+        if (me.destroyed || !me.bkGrid || me.bkGrid.destroyed) {
+            return Promise.resolve();
+        }
         var i = me.selectedInst();
         if (!i) {
-            me.bkGrid.getStore().loadData([]);
+            var store = me.bkGrid.getStore();
+            if (store) { store.loadData([]); }
             return Promise.resolve();
         }
         return PVE.redis.API.q('/instances/' +
             encodeURIComponent(i.get('name')) + '/backups')
             .then(function(list) {
-                me.bkGrid.getStore().loadData(list || []);
+                if (me.destroyed || !me.bkGrid || me.bkGrid.destroyed) {
+                    return;
+                }
+                var store = me.bkGrid.getStore();
+                if (store) { store.loadData(list || []); }
             }).catch(me.apiError);
     },
 
