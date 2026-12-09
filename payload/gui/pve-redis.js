@@ -3662,8 +3662,20 @@ Ext.define('PVE.redis.ClusterCard', {
         me.mon(sp, 'statechange', function(provider, key) {
             if (key !== 'summarycolumns') { return; }
             Proxmox.Utils.updateColumns(me);
+            me.fixGridColumnWidth();
         });
-        me.on('resize', function() { Proxmox.Utils.updateColumns(me); });
+        me.on('resize', function() {
+            Proxmox.Utils.updateColumns(me);
+            me.fixGridColumnWidth();
+        });
+        // Prima applicazione: updateColumns viene invocato solo dagli eventi,
+        // quindi senza questo la griglia resterebbe a meta' larghezza fino
+        // al primo resize della finestra.
+        me.on('afterrender', function() {
+            Ext.defer(function() {
+                if (!me.destroyed) { me.fixGridColumnWidth(); }
+            }, 0, me);
+        });
 
         me.load = function() {
             if (me.destroyed) { return; }
@@ -3771,6 +3783,23 @@ Ext.define('PVE.redis.ClusterCard', {
             },
             interval: 3000,
         });
+    },
+
+    // La griglia Istanze deve occupare SEMPRE l'intera larghezza della card.
+    //
+    // Proxmox.Utils.updateColumns (e updateColumnWidth) assegnano 1/factor a
+    // OGNI figlio diretto del contenitore a colonne. Con la card larga
+    // (>= 1400px) factor vale 2, quindi anche la griglia riceveva
+    // columnWidth 0.5: la tabella si fermava a meta' pagina lasciando vuota
+    // la parte destra. Stato e Risorse devono invece continuare ad
+    // affiancarsi, quindi si corregge solo la griglia.
+    fixGridColumnWidth: function() {
+        var me = this;
+        var g = me.down('#grid');
+        if (!g || g.destroyed) { return; }
+        if (g.columnWidth === 1) { return; }
+        g.columnWidth = 1;
+        if (me.rendered) { me.updateLayout(); }
     },
 });
 
