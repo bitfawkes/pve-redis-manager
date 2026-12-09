@@ -115,7 +115,13 @@ Ext.define('PVE.redis.Utils', {
 
     firewallRenderer: function(v) {
         var m = PVE.redis.Utils.firewallMeta(v);
-        return '<span class="' + m.cls + '"><b>' + m.text + '</b></span>';
+        // m.text puo' essere il valore GREZZO proveniente dall'API quando lo
+        // stato non e' fra quelli noti (firewallMeta ripiega su { text: v }).
+        // Va encodato: altrimenti un valore come "<img src=x onerror=...>"
+        // verrebbe interpretato come HTML nella cella della griglia.
+        return '<span class="' + m.cls + '"><b>' +
+            Ext.htmlEncode(m.text == null ? '' : String(m.text)) +
+            '</b></span>';
     },
 
     // Badge compatto: verde solo quando la connessione e realmente protetta
@@ -1012,10 +1018,16 @@ Ext.define('PVE.redis.InstancesGrid', {
             // orfane (o, peggio, dati che si volevano cancellare).
             var left = d.cleanup_failures || [];
             if (left.length) {
+                // Ogni percorso va encodato SINGOLARMENTE e poi unito con
+                // <br>: encodando la stringa gia' unita (join('<br>')) anche
+                // il separatore veniva trasformato in "&lt;br&gt;" e
+                // l'utente vedeva un unico paragrafo con "<br>" in mezzo.
+                var list = left.map(function(p) {
+                    return Ext.util.Format.htmlEncode(String(p));
+                }).join('<br>');
                 Ext.Msg.alert(gettext('Eliminazione incompleta'),
                     gettext("L'istanza e' stata rimossa, ma questi percorsi "
-                        + "non sono stati cancellati:") + '<br><br>'
-                        + Ext.util.Format.htmlEncode(left.join('<br>')));
+                        + "non sono stati cancellati:") + '<br><br>' + list);
             }
         }).catch(function(e) { Ext.Msg.alert(gettext('Errore'), e.message); });
     },
