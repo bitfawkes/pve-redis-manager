@@ -3607,7 +3607,11 @@ Ext.define('PVE.redis.ClusterCard', {
             {
                 // come PVE.dc.Health: widget stato + conteggi + aggiornamenti
                 title: gettext('Stato'),
-                height: 220,
+                // Stessa altezza di "Risorse": i due pannelli sono
+                // affiancati sulla stessa riga (columnWidth 0.5) e con
+                // altezze diverse creavano un gradino evidente. 250 e' il
+                // valore usato da Risorse (minHeight) e dai pannelli RAM.
+                height: 250,
                 layout: { type: 'hbox', align: 'stretch' },
                 defaults: { flex: 1, xtype: 'box',
                             style: { 'text-align': 'center' } },
