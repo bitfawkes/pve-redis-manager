@@ -858,7 +858,15 @@ sub delete_backup {
             clear_last_backup_if($inst_name, $bid);
             $st->log_event('warning',
                 "istanza '$inst_name': backup $bid eliminato");
-            return JSON::PP::true;
+            # Deve essere un oggetto: le route dichiarano returns => object e
+            # un valore scalare (JSON::PP::true) fa fallire il formatter di
+            # pvesh con "Not a HASH reference", facendo abortire la
+            # transazione e lasciando il backup sul disco.
+            return {
+                id       => $bid,
+                instance => $inst_name,
+                deleted  => JSON::PP::true,
+            };
         }
     );
 }
