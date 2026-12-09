@@ -1469,10 +1469,22 @@ sub _valid_calendar_spec {
 }
 
 sub validate_policy {
-    my ($spec) = @_;
+    my ($spec, $current) = @_;
     $spec //= {};
-    my $freq = defined $spec->{frequency} ? "$spec->{frequency}" : 'daily';
-    my $mode = defined $spec->{mode} ? "$spec->{mode}" : 'full';
+    $current = {} if !$current || ref $current ne 'HASH';
+
+    # Un aggiornamento parziale deve PRESERVARE i campi non indicati.
+    # Prima ogni scrittura ripartiva dai soli valori ricevuti, quindi un
+    # "pvesh set --keep 8" (senza --enabled) riscriveva enabled=false e
+    # DISATTIVAVA i backup automatici. Il merge rende l'API tollerante agli
+    # aggiornamenti parziali, che e' il comportamento atteso sia da pvesh sia
+    # da qualunque client.
+    my $freq_raw = exists $spec->{frequency} ? $spec->{frequency}
+                 : $current->{frequency};
+    my $mode_raw = exists $spec->{mode} ? $spec->{mode}
+                 : $current->{mode};
+    my $freq = defined $freq_raw ? "$freq_raw" : 'daily';
+    my $mode = defined $mode_raw ? "$mode_raw" : 'full';
 
     _err("modalita' backup '$mode' non valida (full|rdb|aof)")
         if $mode ne 'full' && $mode ne 'rdb' && $mode ne 'aof';
@@ -1480,7 +1492,12 @@ sub validate_policy {
         . "(hourly|daily|weekly|OnCalendar=...)")
         if !exists $FREQUENCIES{$freq} && !_valid_calendar_spec($freq);
 
-    my $keep = $spec->{keep};
+    # keep e' opzionale: assente significa "usa il backup_keep globale".
+    # Solo un null esplicito lo azzera; la semplice omissione conserva quello
+    # gia' memorizzato.
+    my $keep;
+    if (exists $spec->{keep}) { $keep = $spec->{keep} }
+    elsif (exists $current->{keep}) { $keep = $current->{keep} }
     if (defined $keep) {
         _err('keep deve essere un intero 1-5000')
             if ref $keep || "$keep" !~ /^-?\d+$/;
@@ -1489,11 +1506,24 @@ sub validate_policy {
             if $keep < 1 || $keep > 5000;
     }
 
+    # enabled: usa il valore inviato se presente, altrimenti conserva
+    # quello corrente (default false solo alla prima creazione).
+    my $enabled;
+    if (exists $spec->{enabled}) {
+        $enabled = $spec->{enabled} ? JSON::PP::true : JSON::PP::false;
+    }
+    elsif (exists $current->{enabled}) {
+        $enabled = $current->{enabled} ? JSON::PP::true : JSON::PP::false;
+    }
+    else {
+        $enabled = JSON::PP::false;
+    }
+
     return {
         frequency => $freq,
         mode      => $mode,
         keep      => $keep,
-        enabled   => ($spec->{enabled} ? JSON::PP::true : JSON::PP::false),
+        enabled   => $enabled,
     };
 }
 
@@ -1629,13 +1659,20 @@ sub sync_backup_timer {
 sub set_backup_policy {
     my ($name, $spec, $sync) = @_;
     $sync = 1 if !defined $sync;
-    my $policy = validate_policy($spec);
 
     return PVE::RedisManager::Store::locked_store(
         sub {
             my ($st) = @_;
             my $inst = $st->data->{instances}{$name};
             _err("istanza '$name' non trovata") if !$inst;
+
+            # La validazione fa merge con la policy gia' memorizzata: un
+            # aggiornamento parziale non deve azzerare i campi omessi
+            # (in particolare 'enabled', che disattiverebbe i backup).
+            my $current = (ref $inst->{backup_policy} eq 'HASH')
+                ? $inst->{backup_policy} : {};
+            my $policy = validate_policy($spec, $current);
+
             $inst->{backup_policy} = $policy;
             $st->save();
 

@@ -290,6 +290,48 @@ ACL
     }
 }
 
+# ------------------------------------------ validate_policy: merge parziale
+# Regressione: un aggiornamento PARZIALE non deve azzerare i campi omessi.
+# In produzione un "pvesh set .../backup-policy --keep 8" (senza --enabled)
+# riscriveva enabled=false e DISATTIVAVA i backup automatici, perche' la
+# validazione ripartiva da zero invece di fondersi con la policy corrente.
+{
+    my $cur = { frequency => 'daily', mode => 'full', keep => 7,
+                enabled => JSON::PP::true };
+
+    # keep soltanto: enabled e gli altri campi devono restare invariati.
+    my $r = PVE::RedisManager::Backup::validate_policy({ keep => 8 }, $cur);
+    is($r->{keep}, 8, 'merge: keep aggiornato');
+    ok($r->{enabled}, 'merge: enabled CONSERVATO (non azzerato)');
+    is($r->{frequency}, 'daily', 'merge: frequency conservata');
+    is($r->{mode}, 'full', 'merge: mode conservato');
+
+    # enabled soltanto: keep deve sopravvivere.
+    $r = PVE::RedisManager::Backup::validate_policy({ enabled => 0 }, $cur);
+    ok(!$r->{enabled}, 'merge: enabled disattivato esplicitamente');
+    is($r->{keep}, 7, 'merge: keep conservato');
+
+    # frequency soltanto.
+    $r = PVE::RedisManager::Backup::validate_policy({ frequency => 'hourly' }, $cur);
+    is($r->{frequency}, 'hourly', 'merge: frequency aggiornata');
+    ok($r->{enabled}, 'merge: enabled conservato con solo frequency');
+
+    # null esplicito su keep: intenzionalmente torna al globale.
+    $r = PVE::RedisManager::Backup::validate_policy({ keep => undef }, $cur);
+    is($r->{keep}, undef, 'merge: keep=undef esplicito lo azzera');
+
+    # enabled esplicito true su policy spenta.
+    $r = PVE::RedisManager::Backup::validate_policy(
+        { enabled => 1 },
+        { frequency => 'daily', mode => 'full', enabled => JSON::PP::false });
+    ok($r->{enabled}, 'merge: enabled riattivato');
+
+    # spec vuoto su policy esistente = nessuna modifica.
+    $r = PVE::RedisManager::Backup::validate_policy({}, $cur);
+    is($r->{keep}, 7, 'merge: nessuna modifica con spec vuoto');
+    ok($r->{enabled}, 'merge: nessuna modifica a enabled');
+}
+
 # ------------------------------------------------------ _valid_calendar_spec
 {
     ok(PVE::RedisManager::Backup::_valid_calendar_spec('daily'), '_valid_calendar_spec: daily');
