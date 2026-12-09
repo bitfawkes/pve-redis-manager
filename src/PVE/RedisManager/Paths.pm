@@ -22,6 +22,31 @@ sub _env {
     return defined($v) && $v ne '' ? $v : $default;
 }
 
+# Come _env, ma per i percorsi che determinano DOVE si scrive e, soprattutto,
+# cosa si cancella. Un valore arbitrario (relativo, con "..", con caratteri
+# strani) sposterebbe le radici gestite e renderebbe inefficaci le guardie di
+# _safe_remove_tree, che confrontano il percorso da rimuovere proprio con
+# queste radici.
+#
+# Le variabili PRM_SYS_* sono legittime solo per isolare i test: un valore
+# accettabile e' quindi un percorso assoluto "semplice". Tutto il resto
+# ricade sul default di produzione, che e' sempre sicuro.
+my $PATH_ENV_RE = qr{\A(/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)\z};
+
+sub _path_env {
+    my ($name, $default) = @_;
+    my $v = $ENV{$name};
+    return $default if !defined $v || $v eq '';
+    my ($clean) = "$v" =~ $PATH_ENV_RE;
+    return $default if !defined $clean;
+    # "." e ".." non sono ammessi in nessuna posizione.
+    for my $seg (split(m{/}, $clean)) {
+        next if $seg eq '';
+        return $default if $seg eq '.' || $seg eq '..';
+    }
+    return $clean;
+}
+
 # PRM_HOME: usata PRM_HOME se impostata, altrimenti /opt/pve-redis-manager.
 # Se si usa il default e /opt/pve-redis-manager non esiste, si ricade sulla
 # directory del progetto (comportamento identico a paths.py).
@@ -74,11 +99,11 @@ sub lock_dir   { return home() . "/var/locks" }
 # Percorsi di sistema per le istanze Redis gestite
 # ---------------------------------------------------------------------------
 
-sub sys_conf_dir  { return _env('PRM_SYS_CONF_DIR', '/etc/pve-redis') }
-sub sys_data_dir  { return _env('PRM_SYS_DATA_DIR', '/var/lib/pve-redis') }
-sub sys_log_dir   { return _env('PRM_SYS_LOG_DIR', '/var/log/pve-redis') }
-sub sys_run_dir   { return _env('PRM_SYS_RUN_DIR', '/run/pve-redis') }
-sub sys_unit_dir  { return _env('PRM_SYS_UNIT_DIR', '/etc/systemd/system') }
+sub sys_conf_dir  { return _path_env('PRM_SYS_CONF_DIR', '/etc/pve-redis') }
+sub sys_data_dir  { return _path_env('PRM_SYS_DATA_DIR', '/var/lib/pve-redis') }
+sub sys_log_dir   { return _path_env('PRM_SYS_LOG_DIR', '/var/log/pve-redis') }
+sub sys_run_dir   { return _path_env('PRM_SYS_RUN_DIR', '/run/pve-redis') }
+sub sys_unit_dir  { return _path_env('PRM_SYS_UNIT_DIR', '/etc/systemd/system') }
 sub unit_prefix   { return _env('PRM_UNIT_PREFIX', 'pveredis-') }
 sub instance_user_prefix { return _env('PRM_INSTANCE_USER_PREFIX', 'rds-') }
 

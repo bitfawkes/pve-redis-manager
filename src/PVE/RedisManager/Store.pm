@@ -285,10 +285,18 @@ sub get_store {
 sub locked_store {
     my ($code) = @_;
     my $lock = PVE::RedisManager::Lock::acquire();
-    my $st = get_store();
-    $st->reload() if $lock->{outermost};
+    my $st;
     my @ret;
     my $ok = eval {
+        # get_store() e reload() stanno DENTRO l'eval: se leggono un file
+        # illeggibile o incontrano un errore di I/O, prima morivano fuori
+        # dal blocco protetto e Lock::release() non veniva mai chiamato.
+        # Il refcount di processo restava a 1, quindi ogni successiva
+        # mutazione dello stesso processo credeva di possedere gia' il lock
+        # e procedeva NON protetta, mentre altri processi restavano bloccati
+        # fino al timeout.
+        $st = get_store();
+        $st->reload() if $lock->{outermost};
         if (wantarray) { @ret = $code->($st); } else { $ret[0] = $code->($st); }
         1;
     };
