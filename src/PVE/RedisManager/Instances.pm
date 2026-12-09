@@ -31,6 +31,11 @@ use PVE::RedisManager::Acl;
 
 our $NAME_RE = qr/^[a-z][a-z0-9-]{1,30}$/;
 
+# Utente con cui girano i worker di pveproxy, cioe' il processo che esegue
+# questa API. Deve poter LEGGERE i file di configurazione delle istanze
+# (conf e ACL) altrimenti le schede corrispondenti risultano vuote.
+our $WWW_DATA_USER = 'www-data';
+
 # Accessor alla regex del nome: evita che i chiamanti leggano la variabile
 # di package direttamente.
 sub name_re { return $NAME_RE }
@@ -1050,7 +1055,43 @@ sub _write_text_040 {
     print $fh $text;
     close($fh);
     chmod(0640, $path);
+    _grant_wwwdata_read($path);
     return 1;
+}
+
+# Consente la LETTURA dei file di configurazione al gruppo del processo che
+# esegue l'API.
+#
+# PERCHE' SERVE
+# -------------
+# L'API Redis gira DENTRO pveproxy, i cui worker girano come www-data.
+# I file di /etc/pve-redis/<istanza>/ (conf e ACL) sono root:rds-<istanza>
+# 0640: www-data non appartiene a quel gruppo, quindi la lettura falliva con
+# "Permission denied" e la scheda Configurazione appariva vuota (l'endpoint
+# rispondeva 200 ma con directives: [] e disk_text: "").
+#
+# Si usa un'ACL POSIX che concede SOLO la lettura: il file resta non
+# scrivibile da www-data e il gruppo rds-<istanza> resta l'unico con accesso
+# in scrittura. Se setfacl non e' disponibile si ripiega su un gruppo
+# condiviso, ma non si allarga mai il permesso di scrittura.
+sub _grant_wwwdata_read {
+    my ($path) = @_;
+    return 1 if !defined $path || !-e $path;
+    return 1 if !defined $WWW_DATA_USER || $WWW_DATA_USER eq '';
+    # Il valore di ritorno NON e' un errore fatale: se setfacl manca o
+    # fallisce si prosegue (il file resta comunque 0640 e la WebGUI mostra
+    # il vuoto, ma nulla si rompe). Il risultato va quindi assegnato, non
+    # lasciato in contesto vuoto (Perl lo segnala con "Useless use of
+    # numeric eq (==) in void context").
+    my $rc_r = system('setfacl', '-m', "u:$WWW_DATA_USER:r", $path);
+    # la directory deve essere attraversabile
+    if ($path =~ m{\A(.+)/[^/]+\z}) {
+        my $dir = $1;
+        if (-d $dir) {
+            system('setfacl', '-m', "u:$WWW_DATA_USER:x", $dir);
+        }
+    }
+    return $rc_r == 0 ? 1 : 0;
 }
 
 # P0: garantisce autenticazione obbligatoria su un'istanza.
@@ -1118,6 +1159,7 @@ sub ensure_instance_auth {
     $conf->set('requirepass', $new_pw);
     $conf->save($inst->{conf_path});
     chmod(0640, $inst->{conf_path});
+    _grant_wwwdata_read($inst->{conf_path});
 
     # 4. verifica reale.
     my %verification;

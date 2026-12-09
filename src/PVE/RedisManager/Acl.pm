@@ -243,6 +243,11 @@ sub write_acl_file {
     open(my $fh, '>', $path) or die "impossibile scrivere $path: $!\n";
     print $fh $content;
     close($fh);
+    # Il file contiene le credenziali ACL: resta 0640 root:rds-<istanza>.
+    # Va pero' concesso in LETTURA a www-data, perche' la scheda ACL della
+    # WebGUI e' servita dall'API che gira nei worker di pveproxy (www-data).
+    chmod(0640, $path);
+    PVE::RedisManager::Instances::_grant_wwwdata_read($path);
     return { path => $path, bytes => length($content) };
 }
 
