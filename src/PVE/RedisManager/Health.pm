@@ -235,6 +235,23 @@ sub check {
         alerts   => \@alerts,
     };
 
+    # --- CONFLITTI DI PORTA ---
+    # verify_port_conflicts() esisteva ma non era chiamata da nessuno: due
+    # istanze registrate sullo stesso numero di porta nello Store non
+    # producevano alcun avviso. Il secondo servizio non parte (bind rifiutato)
+    # e l'utente vedeva solo un "start fallito" generico, senza capire che il
+    # conflitto era con un'altra istanza.
+    my $conflicts = eval {
+        PVE::RedisManager::Instances::verify_port_conflicts($store);
+    } // [];
+    for my $c (@$conflicts) {
+        next if $c->{a} ne $name && $c->{b} ne $name;
+        my $other = $c->{a} eq $name ? $c->{b} : $c->{a};
+        $add->('PRS-008', 'critical',
+               "porta $c->{port} in conflitto con l'istanza '$other'",
+               { port => $c->{port}, other => $other });
+    }
+
     if (!$active) {
         $add->('PRS-007', 'info',
                'istanza non attiva: persistenza non valutabile');
