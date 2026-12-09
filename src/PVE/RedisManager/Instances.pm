@@ -1949,6 +1949,41 @@ sub _delete_locked {
                     if !_safe_remove_aux_tree($safe_p, $name, $key);
             }
         }
+
+        # Directory di appoggio dei ripristini: <data_dir>.restore-bak-<stamp>.
+        # Il restore mette da parte i dati precedenti per poter tornare
+        # indietro; una volta che l'istanza viene ELIMINATA quel materiale
+        # non serve piu' e, se lasciato, resta per sempre sotto
+        # /var/lib/pve-redis come directory orfana (verificato: dopo un
+        # restore + delete restava "m143-b.restore-bak-20261209-113603").
+        # Vengono rimosse SOLO quelle che iniziano esattamente con
+        # "<data_dir>.restore-bak-" e solo se il resto del suffisso e' un
+        # timestamp: nessun altro percorso viene toccato.
+        my $dd = $inst->{data_dir};
+        if (defined $dd && $dd ne '') {
+            (my $ddn = $dd) =~ s{/+\z}{};
+            if (my ($dd_safe) = $ddn =~ m{\A(/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)\z}) {
+                my $dir = File::Basename::dirname($dd_safe);
+                my $base = File::Basename::basename($dd_safe);
+                if (opendir(my $dh, $dir)) {
+                    my @cand = sort grep {
+                        /\A\Q$base\E\.restore-bak-\d{8}-\d{6}\z/
+                    } readdir($dh);
+                    closedir($dh);
+                    for my $c (@cand) {
+                        my $p = "$dir/$c";
+                        next if -l $p || !-d $p;
+                        my $real = eval { Cwd::realpath($p) };
+                        next if !defined $real || $real ne $p;
+                        my $err;
+                        File::Path::remove_tree($p, { error => \$err });
+                        if (($err && @$err) || -e $p) {
+                            push @remove_failures, "restore_bak: $p";
+                        }
+                    }
+                }
+            }
+        }
     }
 
     delete $store->{data}{instances}{$name};
