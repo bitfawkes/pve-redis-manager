@@ -2208,16 +2208,61 @@ sub clone_instance {
         if defined $src->{profile} && $src->{profile} ne '';
 
     if ($copy_data) {
+        # I dati di Redis vivono in memoria: il dump.rdb su disco esiste solo
+        # dopo un salvataggio. Copiare senza forzare un salvataggio produceva
+        # un clone ATTIVO ma VUOTO (0 chiavi) pur con copy_data richiesto.
+        # Si chiede quindi alla sorgente di persistere prima di copiare.
+        my $src_status = eval { status($store, $name) };
+        if ($src_status && ($src_status->{active} // '') eq 'active') {
+            my ($rc, $out, $errout) = redis_cli($src, 'BGSAVE');
+            if ($rc != 0) {
+                my $e = defined $errout && $errout ne '' ? $errout : $out;
+                $e = defined $e ? $e : 'errore sconosciuto';
+                $e =~ s/\s+$//;
+                die "clonazione annullata: impossibile salvare i dati di "
+                  . "'$name' su disco ($e)\n";
+            }
+            # BGSAVE e' asincrono: si attende che il salvataggio sia finito,
+            # altrimenti si copierebbe un file ancora in scrittura.
+            my $deadline = Time::HiRes::time() + 60;
+            while (Time::HiRes::time() < $deadline) {
+                my ($rc2, $info) = redis_cli($src, 'INFO', 'persistence');
+                last if $rc2 != 0;
+                last if $info =~ /^rdb_bgsave_in_progress:0\s*$/m;
+                select(undef, undef, undef, 0.2);
+            }
+        }
+
         for my $fn (qw(dump.rdb appendonlydir)) {
             my $sp = "$src->{data_dir}/$fn";
             next if !-e $sp;
             my $dp = "$inst->{data_dir}/$fn";
-            if (-d $sp) {
-                eval { File::Path::make_path($dp) };
-                eval { system('cp', '-a', $sp . '/.', $dp) };
-            } else {
-                eval { system('cp', '-p', $sp, $dp) };
+            my $ok_copy = eval {
+                if (-d $sp) {
+                    File::Path::make_path($dp);
+                    system('cp', '-a', $sp . '/.', $dp) == 0
+                        or die "cp -a fallito per $sp: $!\n";
+                }
+                else {
+                    system('cp', '-p', $sp, $dp) == 0
+                        or die "cp -p fallito per $sp: $!\n";
+                }
+                1;
+            };
+            if (!$ok_copy) {
+                my $e = $@ // 'errore sconosciuto';
+                $e =~ s/\s+$//;
+                die "clonazione annullata: copia di $fn non riuscita ($e)\n";
             }
+        }
+
+        # Un clone senza alcun file di dati non e' un clone: e' un'istanza
+        # vuota. Se copy_data e' stato richiesto e non c'e' nulla da copiare,
+        # va detto invece di restituire un successo ingannevole.
+        my $has_dump = -e "$inst->{data_dir}/dump.rdb";
+        my $has_aof  = -d "$inst->{data_dir}/appendonlydir";
+        if (!$has_dump && !$has_aof) {
+            die "clonazione annullata: nessun dato da copiare per '$name'\n";
         }
     }
 
