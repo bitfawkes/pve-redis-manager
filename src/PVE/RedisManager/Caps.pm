@@ -370,6 +370,50 @@ sub _resp_read {
     return undef;
 }
 
+# ---------------------------------------------------------------------------
+# Igiene delle istanze di calibrazione
+# ---------------------------------------------------------------------------
+# Ogni calibrazione avvia un redis-server temporaneo. Queste strutture
+# permettono di chiuderlo e di rimuovere la directory anche quando il processo
+# viene interrotto (timeout, SIGTERM, eccezione) prima della fine della
+# funzione: in quel caso il cleanup in coda non viene raggiunto e l'istanza
+# resta viva per sempre. E' esattamente cio' che si e' verificato in produzione:
+# due redis-server orfani attivi da 14 ore su porte 35377 e 43963, con le
+# rispettive directory /tmp/prm-calib-* ancora sul disco.
+our @CALIB_ACTIVE = ();
+our $CALIB_HOOKED = 0;
+
+sub _calib_cleanup_all {
+    while (my $c = pop @CALIB_ACTIVE) {
+        # Chiude l'istanza temporanea. La porta e' quella effimera allocata da
+        # free_port(): non puo' mai essere l'istanza di produzione.
+        eval { _cli($c->{port}, 'shutdown', 'nosave') } if $c->{port};
+        # Se lo shutdown graceful non basta, termina il figlio tramite pidfile.
+        eval {
+            my $pidfile = "$c->{workdir}/calib.pid";
+            if (-f $pidfile) {
+                open(my $pf, '<', $pidfile) or die;
+                my $pid = <$pf>;
+                close($pf);
+                if (defined $pid && $pid =~ /\A\s*(\d+)/) {
+                    my $p = $1;
+                    kill('TERM', $p);
+                    select(undef, undef, undef, 0.2);
+                    kill('KILL', $p) if kill(0, $p);
+                }
+            }
+        };
+        eval {
+            require File::Path;
+            File::Path::rmtree($c->{workdir})
+                if $c->{workdir} && -d $c->{workdir};
+        };
+    }
+}
+
+# Eseguito alla terminazione del processo, per qualunque causa.
+END { _calib_cleanup_all() }
+
 sub calibrate {
     my ($binary) = @_;
     my ($ver_out) = _run($binary, '--version');
@@ -378,6 +422,11 @@ sub calibrate {
     require File::Temp;
     my $workdir = File::Temp::tempdir('prm-calib-XXXXXX', TMPDIR => 1, CLEANUP => 0);
     my $port = free_port();
+
+    # Da questo punto l'istanza temporanea esiste: registrarla permette al
+    # cleanup (END / errore) di chiuderla comunque vada il processo.
+    push @CALIB_ACTIVE, { port => $port, workdir => $workdir };
+
     my $conf = "$workdir/calib.conf";
 
     open(my $cf, '>', $conf) or die "impossibile scrivere $conf: $!\n";

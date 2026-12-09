@@ -135,4 +135,37 @@ SKIP: {
     is(perld5($perl_mig), $py_mig, 'migrations identiche a Python');
 }
 
+# ---------------------------------------------------------------------------
+# Regressione: nessuna istanza di calibrazione deve sopravvivere
+# ---------------------------------------------------------------------------
+# calibrate() avvia un redis-server temporaneo in daemonize. Se il processo
+# viene interrotto prima del cleanup finale, l'istanza restava viva per sempre
+# (verificati in produzione due orfani attivi da 14 ore). Il modulo ora tiene
+# un elenco delle calibrazioni in corso e le chiude in END.
+{
+    local @PVE::RedisManager::Caps::CALIB_ACTIVE = ();
+    local $PVE::RedisManager::Caps::CALIB_HOOKED = 1;
+    ok(defined &PVE::RedisManager::Caps::_calib_cleanup_all,
+       'esiste _calib_cleanup_all');
+
+    # Istanza fittizia: viene chiusa e la directory rimossa.
+    require File::Temp;
+    my $dir = File::Temp::tempdir('prm-calib-test-XXXXXX', TMPDIR => 1,
+                                  CLEANUP => 0);
+    # porta volutamente chiusa: _cli fallisce ma il cleanup non deve morire
+    push @PVE::RedisManager::Caps::CALIB_ACTIVE, { port => 1, workdir => $dir };
+    my $ok = eval { PVE::RedisManager::Caps::_calib_cleanup_all(); 1 };
+    ok($ok, 'cleanup non muore se lo shutdown fallisce');
+    ok(!-d $dir, 'directory di calibrazione rimossa');
+    is(scalar(@PVE::RedisManager::Caps::CALIB_ACTIVE), 0,
+       'elenco delle calibrazioni svuotato');
+
+    # Il codice deve registrare l'istanza PRIMA di avviarla, altrimenti una
+    # morte precoce la lascerebbe orfana.
+    my $src = do { local (@ARGV, $/) = ('src/PVE/RedisManager/Caps.pm'); <> };
+    like($src, qr/push \@CALIB_ACTIVE/, 'calibrate registra l\'istanza');
+    like($src, qr/^END \{ _calib_cleanup_all\(\) \}/m,
+         'cleanup registrato in END (eseguito a ogni uscita)');
+}
+
 done_testing();
