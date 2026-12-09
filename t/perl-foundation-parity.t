@@ -88,7 +88,27 @@ print(json.dumps(secrets.redact(p), sort_keys=True, separators=(',',':')))
 " '{"name":"koinium","requirepass":"topsecret","password":"another","nested":{"masterauth":"x","keep":"visible"},"list":[{"secret":"abc","ok":1}],"text":"requirepass hidden\\nport 6379\\n","diff_unified":"-requirepass old\\n+port 6400\\n"}'`;
 chomp $py_json;
 my $perl_canon = JSON::PP->new->canonical->encode($perl_out);
-is($perl_canon, $py_json, 'redact strutture annidate: identico a Python');
+
+# DIVERGENZA INTENZIONALE DAL RIFERIMENTO PYTHON
+# ---------------------------------------------
+# Il campo diff_unified contiene "-requirepass old". Il riferimento Python
+# non riconosce la direttiva perche' la riga inizia con '-' (prefisso di
+# diff) e lascia la credenziale IN CHIARO. La versione Perl la maschera:
+# e' una correzione di sicurezza, non una regressione.
+# Si confronta quindi il resto del payload, e si verifica separatamente che
+# il campo diff sia mascherato solo nel Perl.
+my $perl_no_diff = { %$perl_out };
+delete $perl_no_diff->{diff_unified};
+my $py_no_diff = JSON::PP->new->canonical->decode($py_json);
+delete $py_no_diff->{diff_unified};
+is(JSON::PP->new->canonical->encode($perl_no_diff),
+   JSON::PP->new->canonical->encode($py_no_diff),
+   'redact strutture annidate: identico a Python (escluso diff_unified)');
+
+like($perl_out->{diff_unified}, qr/requirepass \*\*\*/,
+    'diff_unified: la credenziale e\' mascherata (Python la lascia in chiaro)');
+unlike($perl_out->{diff_unified}, qr/\bold\b/,
+    'diff_unified: nessun valore segreto residuo');
 
 # mask_json_credentials
 my $cfg = { requirepass => 'abc', 'maxmemory' => '2gb', nested => { password => 'p' } };
