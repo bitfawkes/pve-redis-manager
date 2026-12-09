@@ -313,6 +313,35 @@ sub set {
     my $insert_before = $opts{insert_before};
     my $force_single  = exists $opts{force_single} ? $opts{force_single} : 1;
 
+    # Il NOME della direttiva segue la stessa regola del valore: un a capo
+    # nel nome produce due righe distinte ("dir\nport" -> "dir" + "port 1"),
+    # quindi anche questo e' un vettore di iniezione verso il file.
+    # I nomi legittimi di redis.conf sono [a-z0-9-] (es. "maxmemory-policy",
+    # "save", "user"); l'underscore e' accettato per compatibilita' con le
+    # direttive ACL e i nomi generati internamente.
+    if (!defined $name || "$name" !~ /\A[A-Za-z][A-Za-z0-9_-]*\z/) {
+        my $shown = defined $name ? "$name" : 'undef';
+        $shown =~ s/([^\x20-\x7e])/sprintf("\\x%02x",ord($1))/ge;
+        die "nome di direttiva non valido: [$shown]\n";
+    }
+
+    # Un valore con un a capo INIETTA una direttiva arbitraria nel file:
+    #   set('requirepass', "abc\ndir /etc")   produce
+    #   requirepass abc
+    #   dir /etc
+    # Il valore arriva da PUT /instances/{name}/config (campo directives),
+    # quindi e' input utente. Un a capo non e' mai legittimo in una
+    # direttiva redis.conf: va rifiutato, non "sanificato" (sanificare
+    # cambierebbe silenziosamente la configurazione scritta).
+    if (defined $value && !ref $value && "$value" =~ /[\r\n]/) {
+        die "valore non valido per '$name': contiene un a capo\n";
+    }
+    # Stessa ragione per i caratteri di controllo: non compaiono in nessuna
+    # direttiva legittima e possono alterare l'interpretazione del file.
+    if (defined $value && !ref $value && "$value" =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/) {
+        die "valore non valido per '$name': contiene caratteri di controllo\n";
+    }
+
     my $lname = lc $name;
     my $hits  = $self->{_index}->{$lname} // [];
     $value = "$value";
