@@ -105,10 +105,22 @@ chk "nessuna unit pveredis-* in failed" bash -c "
 chk "nessuna unit pveredis-* fantasma" bash -c "
   ! systemctl list-units --all --no-legend 2>/dev/null \
     | grep -qE 'pveredis-.*not-found'"
-chk "nessuna istanza Redis oltre koinium" bash -c "
-  n=\$(systemctl list-units --all --no-legend 2>/dev/null \
-      | grep -oP 'pveredis-\K[a-z0-9-]+(?=\.service)' | sort -u)
-  [ \"\$n\" = koinium ]"
+# Le unit pveredis-backup-<istanza> sono i timer di backup pianificato delle
+# istanze esistenti, non istanze: vanno escluse.
+chk "nessuna istanza Redis oltre koinium" bash -c '
+  n=$(systemctl list-units --all --no-legend 2>/dev/null \
+      | grep -oP "pveredis-\K[a-z0-9-]+(?=\.service)" \
+      | grep -v "^backup-" | sort -u | tr "\n" " ")
+  [ "$n" = "koinium " ]'
+chk "nessun symlink systemd orfano" bash -c '
+  for l in /etc/systemd/system/*.wants/*.service \
+           /etc/systemd/system/*.wants/*.timer; do
+    [ -L "$l" ] || continue
+    case "$l" in
+      *pveredis*|*pve-rammanager*) [ -e "$l" ] || exit 1 ;;
+    esac
+  done
+  exit 0'
 
 # ------------------------------------------------------------- 6. API
 echo "[6] API e autorizzazioni"
