@@ -30,6 +30,38 @@ Proxmox VE è l'unico provider di identità. Non esistono utenti locali,
 password locali o token JWT del manager. La scheda **Utenti** della WebGUI
 mostra gli utenti PVE (sola lettura) e indirizza alla gestione nativa.
 
+## Interfaccia WebGUI
+
+La pagina **Redis** del nodo è una card a colonne (`layout: 'column'`,
+`minWidth: 700`, `defaults: { padding: 5, columnWidth: 1 }`) con tre blocchi:
+
+| Blocco | Struttura | Contenuto |
+|---|---|---|
+| **Stato** | `hbox` a 3 colonne, `height: 250` | `pveHealthWidget` complessivo, box `tpl` con Istanze attive/ferme, `pveHealthWidget` Aggiornamenti |
+| **Risorse** | `hbox` a 3 colonne, `minHeight: 250` | tre `proxmoxGauge`: CPU, Memoria, Disco |
+| **Istanze Redis** | griglia `columnWidth: 1` | stato, nome, porta, bind, versione, memoria, CPU, clienti, ops/sec, chiavi |
+
+`Proxmox.Utils.updateColumnWidth` dispone i blocchi: sotto i 1400 px di
+larghezza piena, sopra si affiancano a due a due. *Stato* e *Risorse* hanno la
+stessa altezza (250 px) così restano allineati quando affiancati.
+
+### Stato degli aggiornamenti
+
+Il widget *Aggiornamenti* riflette `GET /api2/json/redis/updates/redis`, che
+confronta la versione installata di `redis-server` con la candidata di apt:
+
+| `state` | Significato | Visualizzazione |
+|---|---|---|
+| `up_to_date` | candidata non più recente | ✓ *Redis aggiornato (versione)* |
+| `update_available` | candidata più recente | ⚠ *Aggiornamento disponibile: installata → candidata* |
+| `not_installed` | `redis-server` assente | ✕ *non determinabile: redis-server non installato* |
+| `unknown` | apt non risponde, candidata assente, versioni non confrontabili | ✕ *non determinabile: motivo* |
+
+`update_available` è un **booleano JSON**, non `0/1`: il frontend confronta
+con `=== true` / `=== false` e il numero `0` non supera nessuno dei due test.
+Il campo `reason` riporta la causa diagnostica senza esporre segreti. Una
+versione non determinabile non viene mai presentata come "aggiornato".
+
 ## Requisiti
 
 - Proxmox VE 8.x o 9.x
@@ -107,6 +139,41 @@ prove -I src t/
 I test coprono tutti i moduli (parità funzionale), la struttura dell'API,
 il contratto della CLI, le patch di integrazione PVE e il frontend.
 Girano su file system temporaneo e non toccano mai il Redis di produzione.
+
+Suite completa: **47 file, 1719 test**.
+
+## Changelog
+
+### 1.4.7 (2026-12-09) — correttezza dello stato aggiornamenti e allineamento
+
+**Corretto**
+- **Stato aggiornamenti sempre "sconosciuto".** `redis_status()` restituiva
+  `update_available` come `0`/`1` numerico, mentre il frontend confronta con
+  `=== true` / `=== false`: in JavaScript `0 === false` è falso, quindi
+  nessuno dei due rami veniva preso e la UI cadeva sempre sull'`else`. Il
+  difetto dipendeva dal **tipo** del dato, non dal valore, e si manifestava
+  sia con "aggiornato" sia con "aggiornamento disponibile". Ora il campo è
+  un booleano JSON, con `state` e `reason` a corredo.
+- **Versioni malformate trattate come valide.** `dpkg --compare-versions`
+  non segnala una versione non valida con un exit code dedicato: emette un
+  warning e restituisce `0`/`1` come se il confronto fosse legittimo. Aggiunta
+  `valid_version()`, che valida il formato Debian prima del confronto.
+- **Repository non raggiungibili mostrati come "aggiornato".** Se apt non
+  espone una candidata il risultato è ora `state: 'unknown'`, mai
+  `update_available: false`.
+- **Altezza incoerente fra Stato e Risorse.** I due pannelli sono affiancati
+  sulla stessa riga, ma *Stato* era alto 220 px e *Risorse* 250 px: si formava
+  un gradino di 30 px. Portato anche *Stato* a 250.
+
+**Verificato** in produzione: `state: "up_to_date"`, widget *Redis aggiornato
+(5:8.0.2-3+deb13u3)*; pannelli affiancati e allineati a 1675×1108 e
+1675×1450, impilati a larghezza piena sotto i 1400 px.
+
+### 1.4.6 (2026-12-08)
+
+- Rendering firewall: separatore codificato e XSS nel renderer.
+- Verifica del taint mode reale su `_capture`.
+- Conflitti di porta segnalati in fase di creazione.
 
 ## Licenza
 

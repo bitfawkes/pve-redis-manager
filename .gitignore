@@ -21,3 +21,6 @@ __pycache__/
 /etc/
 /requirements.txt
 src.bak/
+
+# artefatto di glob non voluto
+[0]=*
