@@ -1863,6 +1863,15 @@ sub _delete_locked {
             if $store->can('log_event');
     }
 
+    # Esito completo della rimozione. `removed` e' vero SOLO se su disco non
+    # resta nulla da rimuovere: con keep_data l'utente ha chiesto di
+    # conservare i dati, quindi non e' un residuo. `partial` e' il flag che
+    # il chiamante (e il frontend) deve usare per distinguere l'eliminazione
+    # pulita da quella incompleta: prima questa informazione esisteva solo in
+    # cleanup_failures e veniva ignorata, cosi' una cancellazione parziale
+    # veniva mostrata come riuscita lasciando directory orfane.
+    my $complete = @remove_failures ? JSON::PP::false : JSON::PP::true;
+
     # La rotta dichiara returns => object: uno scalare (1) fa fallire il
     # formatter di pvesh con "Can't use string ("1") as a HASH ref",
     # facendo sembrare fallita un'eliminazione gia' completata.
@@ -1870,7 +1879,8 @@ sub _delete_locked {
         name      => $name,
         deleted   => JSON::PP::true,
         keep_data => $keep_data ? JSON::PP::true : JSON::PP::false,
-        removed   => JSON::PP::true,
+        removed   => $complete,
+        complete  => $complete,
         cleanup_failures => \@remove_failures,
     };
 }

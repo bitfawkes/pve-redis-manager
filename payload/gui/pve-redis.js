@@ -1002,9 +1002,21 @@ Ext.define('PVE.redis.InstancesGrid', {
         var me = this;
         PVE.redis.API.request('DELETE',
             '/instances/' + encodeURIComponent(name) +
-            '?keep_data=' + (keepData ? 'true' : 'false')).then(function() {
+            '?keep_data=' + (keepData ? 'true' : 'false')).then(function(res) {
+            var d = (res && res.data) ? res.data : (res || {});
             me.reload();
             PVE.redis.API.bus.fireEvent('instanceschanged');
+            // L'istanza e' stata rimossa dallo Store, ma se resta materiale
+            // su disco l'eliminazione e' INCOMPLETA: va detto all'utente,
+            // altrimenti sembra tutto a posto mentre restano directory
+            // orfane (o, peggio, dati che si volevano cancellare).
+            var left = d.cleanup_failures || [];
+            if (left.length) {
+                Ext.Msg.alert(gettext('Eliminazione incompleta'),
+                    gettext("L'istanza e' stata rimossa, ma questi percorsi "
+                        + "non sono stati cancellati:") + '<br><br>'
+                        + Ext.util.Format.htmlEncode(left.join('<br>')));
+            }
         }).catch(function(e) { Ext.Msg.alert(gettext('Errore'), e.message); });
     },
 });
