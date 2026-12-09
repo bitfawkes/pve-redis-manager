@@ -37,9 +37,36 @@ require PVE::RedisManager::Health;
     is($st->{package}, 'redis-server', 'redis_status: pacchetto');
     like($st->{installed}, qr/^\d/, 'redis_status: versione installata presente');
     like($st->{candidate}, qr/^\d/, 'redis_status: candidata presente');
-    ok(defined $st->{update_available}, 'redis_status: update_available definito');
-    ok($st->{update_available} eq '0' || $st->{update_available} eq '1',
-       'redis_status: update_available booleano 0/1');
+    # REGRESSIONE M27: il backend deve restituire un BOOLEANO JSON, non 0/1.
+    # Il frontend confronta con === true / === false; con il numero 0 nessuno
+    # dei due test passa e la UI mostra "Stato aggiornamenti sconosciuto".
+    ok(defined $st->{update_available},
+       'redis_status: update_available definito');
+    my $is_bool = ref($st->{update_available}) eq 'JSON::PP::Boolean';
+    ok($is_bool,
+       'M27: update_available e\' un booleano JSON (non 0/1 numerico)');
+    is(JSON::PP::is_bool($st->{update_available}), 1,
+       'M27: update_available serializza come true/false');
+
+    # state e' presente e coerente con update_available
+    ok(defined $st->{state}, 'M27: campo state presente');
+    my %stati_validi = map { $_ => 1 } qw(
+        update_available up_to_date not_installed unknown);
+    ok($stati_validi{ $st->{state} },
+       "M27: state valido (" . ($st->{state} // 'undef') . ')');
+    if ($st->{state} eq 'update_available') {
+        is(JSON::PP::is_bool($st->{update_available}) &&
+           $st->{update_available} ? 1 : 0, 1,
+           'M27: state=update_available <-> update_available true');
+    } elsif ($st->{state} eq 'up_to_date') {
+        ok(!$st->{update_available},
+           'M27: state=up_to_date <-> update_available false');
+    } else {
+        ok(!defined $st->{update_available},
+           'M27: state non determinabile <-> update_available undef');
+        ok(defined $st->{reason} && $st->{reason} ne '',
+           'M27: stato non determinabile fornisce reason diagnostica');
+    }
 
     # cache: la seconda chiamata senza force restituisce lo stesso oggetto
     my $st2 = PVE::RedisManager::Updates::redis_status(0);

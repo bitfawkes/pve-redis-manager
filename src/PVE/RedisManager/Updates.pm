@@ -13,6 +13,7 @@ package PVE::RedisManager::Updates;
 use strict;
 use warnings;
 use Time::HiRes ();
+use JSON ();
 
 use PVE::RedisManager::Instances;
 
@@ -21,6 +22,20 @@ sub cache_seconds { return 300 }
 my $CACHE = { ts => 0, data => undef };
 
 sub reset_cache { $CACHE = { ts => 0, data => undef } }
+
+# Riconosce una versione Debian plausibile: [epoch:]upstream[-revision].
+# dpkg accetta quasi tutto emettendo solo un warning, quindi il filtro deve
+# essere esplicito: una versione deve iniziare con una cifra (eventualmente
+# dopo "epoch:") e contenere solo caratteri ammessi da Debian policy.
+sub valid_version {
+    my ($v) = @_;
+    return 0 if !defined $v || $v eq '';
+    return 0 if length($v) > 200;
+    # epoch opzionale
+    return 0 if $v !~ m{\A(?:\d+:)?[0-9][A-Za-z0-9.+~:-]*\z};
+    return 0 if $v =~ /[^A-Za-z0-9.+~:-]/;
+    return 1;
+}
 
 # Esegue un comando e restituisce stdout se l'exit code e' 0, altrimenti undef.
 sub _run {
@@ -75,15 +90,57 @@ sub redis_status {
     my $installed = installed_version($pkg);
     my $candidate = candidate_version($pkg);
 
+    # update_available e' un BOOLEANO JSON (JSON::true / JSON::false), non 0/1:
+    # il frontend confronta con === false / === true, e il numero 0 non supera
+    # nessuno dei due test, facendo cadere la UI sul ramo "sconosciuto".
+    # state riassume l'esito in una stringa stabile pensata per la UI.
     my $update_available;
-    if (defined $installed && defined $candidate
-        && $installed ne '' && $candidate ne '') {
+    my $state;
+    my $reason;
+    if (!defined $installed || $installed eq '') {
+        # redis-server non installato (o dpkg-query non risponde)
+        $state  = 'not_installed';
+        $reason = 'redis-server non installato';
+    } elsif (!defined $candidate || $candidate eq '' ||
+             $candidate eq '(none)') {
+        # apt non espone una versione candidata: repository non raggiungibili
+        # o pacchetto non presente in alcun repo. NON e' "aggiornato".
+        $state  = 'unknown';
+        $reason = 'nessuna versione candidata da apt (repository non raggiungibili?)';
+    } else {
         my $dpkg = PVE::RedisManager::Instances::_which('dpkg');
-        if (defined $dpkg) {
-            my ($rc) = PVE::RedisManager::Instances::_capture(
+        if (!defined $dpkg) {
+            $state  = 'unknown';
+            $reason = 'dpkg non disponibile';
+        } elsif (!valid_version($installed) || !valid_version($candidate)) {
+            # dpkg --compare-versions NON segnala le versioni malformate con
+            # un exit code diverso: emette un warning su stderr e prosegue,
+            # restituendo 0 o 1 come se il confronto fosse valido. Senza un
+            # controllo esplicito una versione spazzatura farebbe apparire il
+            # sistema "aggiornato" (o "da aggiornare") in modo arbitrario.
+            $state  = 'unknown';
+            $reason = 'versioni non confrontabili';
+        } else {
+            my ($rc, undef, $err) = PVE::RedisManager::Instances::_capture(
                 $dpkg, '--compare-versions', $candidate, 'gt', $installed,
                 { timeout => 10 });
-            $update_available = $rc == 0 ? 1 : 0;
+            if ($rc == 0) {
+                $update_available = JSON::true;
+                $state            = 'update_available';
+            } elsif ($rc == 1) {
+                # exit 1 = confronto valido, candidata NON piu' nuova
+                $update_available = JSON::false;
+                $state            = 'up_to_date';
+            } else {
+                # exit >1 = errore dpkg (argomenti non validi, fork fallito)
+                $state  = 'unknown';
+                $reason = 'versioni non confrontabili';
+                my $e = defined $err ? $err : '';
+                $e =~ s/\s+/ /g;
+                $e =~ s/^\s+//;
+                $e =~ s/\s+$//;
+                $reason .= " ($e)" if $e ne '';
+            }
         }
     }
 
@@ -92,6 +149,8 @@ sub redis_status {
         installed        => $installed,
         candidate        => $candidate,
         update_available => $update_available,
+        state            => $state,
+        reason           => $reason,
     };
     $CACHE->{ts}   = Time::HiRes::time();
     $CACHE->{data} = $data;
