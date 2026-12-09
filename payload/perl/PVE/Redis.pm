@@ -584,7 +584,26 @@ _register(
     method      => 'PUT',
     description => "Aggiorna i campi modificabili di una istanza.",
     additionalProperties => 1,
-    properties  => { name => { type => 'string' } },
+    # Le proprieta' modificabili vanno DICHIARATE: con properties vuote
+    # pvesh non genera alcuna opzione e la route diventa irraggiungibile
+    # ("Unknown option: port"), rendendo update_instance di fatto morto.
+    properties  => {
+        name       => { type => 'string' },
+        port       => { type => 'integer', optional => 1, minimum => 1,
+                        maximum => 65535, description => 'Porta di ascolto.' },
+        bind       => { type => 'string', optional => 1,
+                        description => 'Indirizzo di ascolto.' },
+        guest_bind => { type => 'string', optional => 1,
+                        description => 'Indirizzo aggiuntivo (bind multiplo).' },
+        binary     => { type => 'string', optional => 1,
+                        description => 'Percorso di redis-server.' },
+        version    => { type => 'string', optional => 1,
+                        description => 'Versione dichiarata del binario.' },
+        resources  => { type => 'string', optional => 1,
+                        description => 'Risorse systemd (JSON).' },
+        description => { type => 'string', optional => 1,
+                         description => 'Descrizione libera.' },
+    },
     returns     => { type => 'object' },
     code => sub {
         my ($param) = @_;

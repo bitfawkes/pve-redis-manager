@@ -2096,10 +2096,38 @@ sub update_instance {
             if $store->can('log_event');
     }
     if ($bind_changed || $binary_changed) {
-        $store->log_event('warning',
-            "istanza '$name': bind/binary aggiornati (configurazione "
-          . "persistente); per applicare al servizio attivo usare Riavvia")
-            if $store->can('log_event');
+        # Applicare la configurazione al servizio GIA' ATTIVO. Prima ci si
+        # limitava a scrivere il file: redis.conf finiva su una porta nuova
+        # mentre il processo restava sulla vecchia, lasciando l'istanza in
+        # uno stato incoerente (lo Store e il conf dicevano 6402, Redis
+        # ascoltava su 6401) e ogni controllo successivo falliva.
+        # Un'istanza ferma non ha nulla da riavviare: la nuova configurazione
+        # sara' letta al prossimo avvio.
+        my $was_active = 0;
+        eval {
+            my $s = status($store, $name);
+            $was_active = 1 if $s && ($s->{active} // '') eq 'active';
+        };
+        if ($was_active) {
+            my $ok = eval { control($store, $name, 'restart'); 1 };
+            if (!$ok) {
+                my $e = $@ // 'errore sconosciuto';
+                $e =~ s/\s+$//;
+                $store->log_event('warning',
+                    "istanza '$name': configurazione salvata ma riavvio non "
+                  . "riuscito ($e)") if $store->can('log_event');
+            }
+            else {
+                $store->log_event('info',
+                    "istanza '$name': configurazione applicata (servizio "
+                  . "riavviato)") if $store->can('log_event');
+            }
+        }
+        else {
+            $store->log_event('info',
+                "istanza '$name': configurazione aggiornata (istanza ferma, "
+              . "sara' applicata all'avvio)") if $store->can('log_event');
+        }
     }
     return $inst;
 }
