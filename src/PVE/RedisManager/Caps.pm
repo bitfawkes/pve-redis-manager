@@ -48,6 +48,8 @@ sub _run {
     return ('', 'fork fallito', -1) if !defined $pid;
     if (!$pid) {
         open(STDERR, '>&', \*STDOUT);
+        # pveproxy gira con -T: senza untaint exec rifiuta il PATH ereditato.
+        $ENV{PATH} = PVE::RedisManager::Exec::safe_path($ENV{PATH});
         my @safe = PVE::RedisManager::Exec::prepare(@cmd);
         { no warnings 'exec'; exec { $safe[0] } @safe; }
         POSIX::_exit(127);
@@ -443,6 +445,8 @@ sub calibrate {
         if (!$pid) {
             open(STDOUT, '>', "$workdir/boot.out");
             open(STDERR, '>&', \*STDOUT);
+            # pveproxy gira con -T: PATH va ripulito prima di exec.
+            $ENV{PATH} = PVE::RedisManager::Exec::safe_path($ENV{PATH});
             my @safe = PVE::RedisManager::Exec::prepare($binary, $conf);
             { no warnings 'exec'; exec { $safe[0] } @safe; }
             POSIX::_exit(127);

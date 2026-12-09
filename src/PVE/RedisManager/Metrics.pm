@@ -148,6 +148,8 @@ sub _run_stdin {
         # Chiude gli originali, lasciando aperti solo le copie 0,1,2.
         close $r_in;  close $r_out;  close $r_err;
         close $w_in;  close $w_out;  close $w_err;
+        # pveproxy gira con -T: senza untaint exec rifiuta il PATH ereditato.
+        $ENV{PATH} = PVE::RedisManager::Exec::safe_path($ENV{PATH});
         my @safe = PVE::RedisManager::Exec::prepare($bin, @args);
         { no warnings 'exec';
           exec { $safe[0] } @safe; }

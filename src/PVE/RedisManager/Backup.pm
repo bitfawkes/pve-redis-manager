@@ -26,6 +26,7 @@ use POSIX qw(strftime);
 use Digest::SHA qw(sha256_hex);
 use JSON::PP;
 use Time::HiRes qw(time sleep);
+use Time::Local qw(timegm timelocal);
 
 use PVE::RedisManager::Paths;
 use PVE::RedisManager::Store;
@@ -159,6 +160,10 @@ sub _run {
         # reached" e' falso e sporcherebbe lo STDERR (visibile nei log di
         # pveproxy e nei comandi che leggono l'output).
         {
+            # pveproxy gira con -T: il PATH ereditato e' contaminato e
+            # exec lo rifiuta ("Insecure $ENV{PATH}"). Va ripulito, come
+            # gia' avviene in Instances.pm.
+            $ENV{PATH} = PVE::RedisManager::Exec::safe_path($ENV{PATH});
             my @safe = PVE::RedisManager::Exec::prepare(@$cmd);
             no warnings 'exec';
             exec { $safe[0] } @safe;
@@ -1372,10 +1377,48 @@ sub _next_run {
     my $r = _systemctl('show', _timer_unit($name),
         '-p', 'NextElapseUSecRealtime', '--value');
     my $v = $r->{out} // '';
-    $v =~ s/^\s+//; $v =~ s/\s+$//;
+    $v =~ s/^\s+//;
+    $v =~ s/\s+$//;
     return undef if $v eq '' || $v eq '0';
-    return undef if $v !~ /^\d+$/;
-    return strftime('%Y-%m-%dT%H:%M:%S', localtime(int($v / 1000000)));
+
+    # Due formati possibili a seconda del tipo di timer:
+    #  - microsecondi epoch (timer monotonic/relative): "1765336290000000"
+    #  - data leggibile (timer OnCalendar): "Thu 2026-12-10 03:11:30 CET"
+    # Il vecchio codice accettava solo il primo e scartava sempre il
+    # secondo, lasciando next_run perennemente null per i backup OnCalendar.
+    if ($v =~ /^\d+$/) {
+        return strftime('%Y-%m-%dT%H:%M:%S', localtime(int($v / 1000000)));
+    }
+
+    my $epoch = _parse_systemd_datetime($v);
+    return undef if !defined $epoch;
+    return strftime('%Y-%m-%dT%H:%M:%S', localtime($epoch));
+}
+
+# Converte la data stampata da systemctl (es. "Thu 2026-12-10 03:11:30 CET"
+# oppure "Thu 2026-12-10 03:11:30") in epoch locale. Restituisce undef se il
+# formato non e' riconosciuto: non deve mai far fallire la lettura della policy.
+sub _parse_systemd_datetime {
+    my ($s) = @_;
+    return undef if !defined $s;
+    $s =~ s/^\s+//;
+    $s =~ s/\s+$//;
+    return undef if length($s) > 64;
+
+    # "[Giorno] YYYY-MM-DD HH:MM:SS [TZ]"
+    return undef
+        if $s !~ /^(?:\S+\s+)?(\d{4})-(\d{2})-(\d{2})\s+
+                    (\d{2}):(\d{2}):(\d{2})(?:\s+\S+)?$/x;
+    my ($Y, $M, $D, $h, $m, $sec) =
+        ($1 + 0, $2 + 0, $3 + 0, $4 + 0, $5 + 0, $6 + 0);
+    return undef if $M < 1 || $M > 12 || $D < 1 || $D > 31;
+    return undef if $h > 23 || $m > 59 || $sec > 60;
+
+    # systemctl stampa l'ora locale del nodo: timelocal la reinterpreta
+    # nello stesso fuso, quindi la conversione resta coerente.
+    my $epoch = eval { timelocal($sec, $m, $h, $D, $M - 1, $Y) };
+    return undef if !defined $epoch;
+    return $epoch;
 }
 
 sub get_backup_policy {
