@@ -212,6 +212,42 @@ sub _register {
     my $readonly_post = $r{readonly_post} ? 1 : 0;
     my $priv = ($mutating && !$readonly_post) ? 'Sys.Modify' : 'Sys.Audit';
 
+    # PERCORSO PRIVILEGIATO NATIVO DI PROXMOX VE
+    # ------------------------------------------
+    # pveproxy termina TLS e serve la WebGUI come www-data, ma NON esegue
+    # le operazioni che richiedono privilegi: PVE::HTTPServer::rest_handler
+    # controlla
+    #
+    #     my $euid = $>;
+    #     if ($info->{protected} && ($euid != 0)) {
+    #         $resp = { proxy => 'localhost', proxy_params => $params };
+    #         return;
+    #     }
+    #
+    # e inoltra la richiesta a pvedaemon (127.0.0.1:85, root) via
+    # proxy_request(), che propaga cookie/CSRF e PVEClientIP per l'audit
+    # trail. Gli endpoint nativi che devono toccare file o servizi di
+    # sistema dichiarano semplicemente 'protected => 1' (es.
+    # PVE::API2::AccessControl per lo shadow file).
+    #
+    # pvedaemon carica gia' PVE::API2::Redis (PVE::API2), quindi la stessa
+    # rotta viene eseguita la' come root: e' ESATTAMENTE lo stesso
+    # meccanismo, nessun sudoers e nessun helper privilegiato aggiuntivo.
+    #
+    # Senza questo flag ogni handler girava nel worker www-data e
+    # chown()/systemctl/useradd fallivano per mancanza di privilegi (il
+    # difetto per cui la creazione di istanze era impossibile).
+    #
+    # Si applica solo alle mutazioni con effetti di sistema. Le GET restano
+    # nel proxy (piu' veloci, nessun fork) e restituiscono solo dati che
+    # www-data puo' gia' leggere.
+    #
+    # Nota: la dichiarazione deve essere incondizionata. Con
+    # "my $protected = 1 if $cond;" la variabile resta non dichiarata
+    # quando la condizione e' falsa e il flag non arriva mai a
+    # register_method.
+    my $protected = exists $r{protected} ? $r{protected} : ($mutating ? 1 : 0);
+
     __PACKAGE__->register_method({
         name        => $r{name},
         path        => ($r{path} // ''),
@@ -223,6 +259,8 @@ sub _register {
             properties => ($r{properties} // {}),
         },
         returns => ($r{returns} // { type => 'object' }),
+        # 'protected' e' letto da PVE::HTTPServer::rest_handler.
+        protected => $protected,
         code => sub {
             my ($param) = @_;
             return _guard(sub { $r{code}->($param) });
@@ -317,7 +355,25 @@ _register(
     path        => 'system/info',
     method      => 'GET',
     description => 'Informazioni sul nodo, sui binari Redis e sui report.',
-    returns     => { type => 'object' },
+    returns     => {
+        type       => 'object',
+        properties => {
+            manager_version    => { type => 'string' },
+            node               => { type => 'string' },
+            perl               => { type => 'string' },
+            pve                => { type => 'object' },
+            redis_binaries     => { type => 'object' },
+            capability_reports => { type => 'array' },
+            instances          => { type => 'integer' },
+            profiles           => { type => 'integer' },
+            workloads          => { type => 'integer' },
+            server_time        => { type => 'string' },
+            euid               => { type => 'integer' },
+            egid               => { type => 'integer' },
+            user               => { type => 'string' },
+            protected_route    => { type => 'integer' },
+        },
+    },
     code => sub {
         my ($param) = @_;
         my $d = _data();
@@ -335,6 +391,13 @@ _register(
             profiles           => $profiles,
             workloads          => $workloads,
             server_time        => _now(),
+            # Diagnostica dei privilegi: mostra con quale EUID/EGID gira
+            # l'handler. 0 = pvedaemon (percorso privilegiato), 33 =
+            # www-data (worker pveproxy, nessun privilegio).
+            euid               => $>,
+            egid               => int($)),
+            user               => scalar((POSIX::uname())[6] // ''),
+            protected_route    => 1,
         };
     },
 );

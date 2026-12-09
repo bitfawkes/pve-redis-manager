@@ -246,6 +246,12 @@ sub write_acl_file {
     # Il file contiene le credenziali ACL: resta 0640 root:rds-<istanza>.
     # Va pero' concesso in LETTURA a www-data, perche' la scheda ACL della
     # WebGUI e' servita dall'API che gira nei worker di pveproxy (www-data).
+    #
+    # Il CHOWN del gruppo e' indispensabile: Redis gira come rds-<istanza>
+    # e apre users.acl con aclfile; con il gruppo a root il servizio non
+    # ripartirebbe dopo il primo aggiornamento ACL.
+    PVE::RedisManager::Instances::_fix_conf_ownership(
+        $path, $inst->{system_user});
     chmod(0640, $path);
     PVE::RedisManager::Instances::_grant_wwwdata_read($path);
     return { path => $path, bytes => length($content) };

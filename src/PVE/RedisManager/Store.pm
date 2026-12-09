@@ -250,6 +250,15 @@ sub log_event {
 my $STORE;
 my $STORE_MTIME;
 
+# Azzera la cache di processo. Serve ai test che puntano PRM_DATA_HOME a una
+# sandbox: senza reset il primo get_store() resterebbe agganciato al file
+# precedente. Non usare in produzione salvo cambio di configurazione.
+sub reset_cache {
+    $STORE = undef;
+    $STORE_MTIME = undef;
+    return;
+}
+
 sub get_store {
     my $path = PVE::RedisManager::Paths::store_file();
 

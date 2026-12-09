@@ -24,6 +24,7 @@ use POSIX ();
 use Time::HiRes ();
 use File::Path ();
 use File::Basename ();
+use Cwd ();
 use JSON::PP ();
 
 use PVE::RedisManager::Paths;
@@ -1049,14 +1050,303 @@ sub _read_text {
     return defined $t ? $t : '';
 }
 
+# Rimozione ricorsiva sicura sotto taint mode.
+#
+# File::Path::remove_tree() chiama chdir(): con -T (pveproxy/pvedaemon) un
+# percorso contaminato provocherebbe
+#   Insecure dependency in chdir while running with -T switch
+# Anche i percorsi "sicuri" vanno decontaminati, perche' arrivano da JSON.
+# La cattura ammette solo percorsi assoluti composti da caratteri sicuri,
+# esclude ".." (nessun componente puo' essere "." o "..") e rifiuta
+# esplicitamente le radici di sistema: una delete non deve mai poter
+# cancellare /, /var, /etc o /usr.
+# Rimozione fail-closed delle directory AUSILIARIE di un'istanza
+# (log, run, conf). Stessa severita' di _safe_remove_tree, ma il percorso
+# atteso non e' la data_dir: si verifica che sia esattamente
+# <radice sys_*>/<istanza> per il tipo indicato.
+#
+# Autorizzazione: deriva dal nome istanza piu' il tipo di directory; non
+# esistono variabili d'ambiente che possano allargarla.
+sub _safe_remove_aux_tree {
+    my ($path, $owner_name, $kind) = @_;
+
+    my $refuse = sub {
+        warn "remove_tree rifiutato ($kind): $_[0]\n";
+        return 0;
+    };
+
+    return $refuse->('argomenti assenti')
+        if !defined $path || "$path" eq ''
+        || !defined $owner_name || "$owner_name" eq ''
+        || !defined $kind || "$kind" eq '';
+    return $refuse->('nome istanza non valido')
+        if "$owner_name" !~ /\A[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\z/;
+
+    my %fn = (
+        log_dir  => 'sys_log_dir',
+        run_dir  => 'sys_run_dir',
+        conf_dir => 'sys_conf_dir',
+    );
+    return $refuse->("tipo non ammesso: $kind") if !exists $fn{$kind};
+
+    my $root = eval { PVE::RedisManager::Paths->can($fn{$kind})->() };
+    return $refuse->("impossibile determinare $fn{$kind}: rifiuto prudenziale")
+        if !defined $root || "$root" eq '';
+    (my $rn = "$root") =~ s{/+\z}{};
+    return $refuse->("radice $fn{$kind} non assoluta: rifiuto")
+        if $rn !~ m{\A/};
+
+    my $expected = "$rn/$owner_name";
+    my ($clean) = "$path" =~ m{\A(/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)\z}
+        or return $refuse->("percorso non ammesso: $path");
+    $clean =~ s{/+\z}{};
+    return $refuse->("$clean non e' il percorso atteso $expected")
+        if $clean ne $expected;
+    return $refuse->("la directory e' un link simbolico: $clean") if -l $clean;
+    return $refuse->("non e' una directory: $clean") if !-d $clean;
+
+    my $real = eval { Cwd::realpath($clean) };
+    return $refuse->("impossibile risolvere $clean")
+        if !defined $real || $real eq '';
+    (my $realn = $real) =~ s{/+\z}{};
+    return $refuse->("il percorso reale ($real) differisce da $clean")
+        if $realn ne $clean;
+
+    # Nessun'altra istanza deve rivendicare lo stesso percorso.
+    my $conflict = eval {
+        require PVE::RedisManager::Store;
+        my $st = PVE::RedisManager::Store::get_store();
+        my $insts = $st->data->{instances} // {};
+        for my $nm (sort keys %$insts) {
+            next if $nm eq $owner_name;
+            my $o = $insts->{$nm} or next;
+            my $op = $o->{$kind};
+            next if !defined $op || $op eq '';
+            (my $opn = $op) =~ s{/+\z}{};
+            next if $opn eq '';
+            return $nm if $clean eq $opn
+                       || index($clean, "$opn/") == 0
+                       || index($opn, "$clean/") == 0;
+        }
+        return undef;
+    };
+    return $refuse->("percorso condiviso con l'istanza '$conflict'")
+        if defined $conflict && $conflict ne '';
+
+    my $err;
+    File::Path::remove_tree($clean, { error => \$err });
+    if ($err && @$err) {
+        my $f = $err->[0];
+        $refuse->('rimozione incompleta: '
+            . (ref $f eq 'HASH' ? ($f->{error} // 'errore') : "$f"));
+        return 0;
+    }
+    return 0 if -e $clean;
+    return 1;
+}
+
+# Rimozione ricorsiva di una directory di istanza, in modalita' FAIL-CLOSED.
+#
+# CONTESTO E PERCHE' E' SCRITTA COSI'
+# -----------------------------------
+# Il 2026-12-09 questa funzione e' stata chiamata (da un test) su un percorso
+# di produzione e ha cancellato /var/lib/pve-redis e /var/log/pve-redis:
+# Redis KoInIuM e' rimasto vivo con cwd "(deleted)" e in stato MISCONF.
+# La lezione: una protezione "best-effort" non basta. Ogni condizione che non
+# puo' essere VERIFICATA deve produrre un RIFIUTO, non un via libera.
+#
+# Firma: _safe_remove_tree($path, $owner_name)
+#   $owner_name = nome dell'istanza a cui il percorso DEVE appartenere.
+#                 E' l'unica autorizzazione possibile e deriva dal contesto
+#                 della chiamata (l'istanza che si sta eliminando), non da
+#                 variabili d'ambiente.
+#
+# Restituisce 1 solo se la directory e' stata rimossa per intero e senza
+# errori; 0 in ogni altro caso (rifiuto o rimozione incompleta).
+sub _safe_remove_tree {
+    my ($path, $owner_name) = @_;
+
+    my $refuse = sub {
+        my ($why) = @_;
+        warn "remove_tree rifiutato: $why\n";
+        return 0;
+    };
+
+    # ---- 1. argomenti obbligatori ------------------------------------
+    return $refuse->('percorso assente')
+        if !defined $path || "$path" eq '';
+    return $refuse->('nome istanza assente (autorizzazione non derivabile)')
+        if !defined $owner_name || "$owner_name" eq '';
+
+    # Il nome istanza deve essere un identificativo semplice: da esso
+    # dipendono i confronti di percorso, quindi niente metacaratteri.
+    return $refuse->('nome istanza non valido')
+        if "$owner_name" !~ /\A[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\z/;
+
+    # ---- 2. forma del percorso ---------------------------------------
+    # Solo percorsi assoluti di caratteri sicuri. La cattura decontamina
+    # (necessario sotto -T) e scarta "..", spazi, newline e metacaratteri.
+    my ($clean) = "$path" =~ m{\A(/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)\z}
+        or return $refuse->("percorso non ammesso: $path");
+    $clean =~ s{/+\z}{};          # niente slash finale
+    my @seg = grep { $_ ne '' } split(m{/}, $clean);
+    return $refuse->("percorso troppo corto: $clean") if @seg < 2;
+
+    # Un componente "." o ".." non e' ammesso in nessuna posizione.
+    for my $c (@seg) {
+        return $refuse->("componente non ammesso in $clean")
+            if $c eq '.' || $c eq '..';
+    }
+
+    # Il percorso deve terminare con il nome dell'istanza autorizzata.
+    return $refuse->("il percorso $clean non appartiene all'istanza "
+                   . "'$owner_name'") if $seg[-1] ne $owner_name;
+
+    # ---- 3. niente symlink, ne' sul percorso ne' sui componenti ------
+    # unlink/remove_tree su un symlink rimuove il LINK, ma se un componente
+    # intermedio e' un link si finisce a operare fuori dagli alberi attesi.
+    for my $i (1 .. $#seg) {
+        my $prefix = '/' . join('/', @seg[0 .. $i - 1]);
+        next if $i == 1;
+        return $refuse->("componente simbolico nel percorso: $prefix")
+            if -l $prefix;
+    }
+    return $refuse->("la directory e' un link simbolico: $clean") if -l $clean;
+    return $refuse->("non e' una directory: $clean") if !-d $clean;
+
+    # Il percorso reale (dopo risoluzione) deve coincidere: difesa contro
+    # mount bind e link nei componenti intermedi che la stat non rivela.
+    my $real = eval { Cwd::realpath($clean) };
+    return $refuse->("impossibile risolvere il percorso reale: $clean")
+        if !defined $real || $real eq '';
+    (my $realn = $real) =~ s{/+\z}{};
+    return $refuse->("il percorso reale ($real) differisce da quello "
+                   . "richiesto ($clean)") if $realn ne $clean;
+
+    # ---- 4. mai le radici di sistema ---------------------------------
+    my %fatal = map { $_ => 1 } qw(var etc usr bin sbin lib lib32 lib64 boot
+                                   dev proc sys run home root tmp opt srv
+                                   media mnt lost+found);
+    return $refuse->("radice di sistema protetta: $clean")
+        if $fatal{ $seg[0] } && @seg < 3;
+
+    # ---- 5. mai le directory RADICI gestite dal manager --------------
+    # Se anche solo una di queste non e' determinabile, si RIFIUTA.
+    my %root_names = (
+        sys_data_dir => 1, sys_log_dir => 1,
+        sys_run_dir  => 1, sys_conf_dir => 1, home => 1,
+    );
+    my %roots;
+    for my $fn (sort keys %root_names) {
+        my $v = eval { PVE::RedisManager::Paths->can($fn)->() };
+        return $refuse->("impossibile determinare $fn: rifiuto prudenziale")
+            if !defined $v || "$v" eq '';
+        (my $vn = "$v") =~ s{/+\z}{};
+        return $refuse->("$fn non e' un percorso assoluto: rifiuto")
+            if $vn !~ m{\A/};
+        $roots{$vn} = $fn;
+    }
+    return $refuse->("$clean e' una directory radice gestita ($roots{$clean})")
+        if exists $roots{$clean};
+    # ... e nessuna radice puo' stare SOTTO il percorso da rimuovere:
+    # cancellare /var/lib/pve-redis rimuoverebbe anche le radici dei log.
+    for my $r (sort keys %roots) {
+        return $refuse->("il percorso $clean contiene la radice gestita $r")
+            if index($r, "$clean/") == 0;
+    }
+
+    # ---- 6. autorizzazione dallo STORE (fail-closed) -----------------
+    # Il percorso deve essere la data_dir (o una sua sottodirectory) di
+    # UNA istanza registrata, e deve essere QUELLA autorizzata.
+    my $inst_path = eval {
+        require PVE::RedisManager::Store;
+        my $st = PVE::RedisManager::Store::get_store();
+        $st->data->{instances}{$owner_name};
+    };
+    return $refuse->("Store non disponibile o istanza '$owner_name' assente: "
+                   . "rifiuto prudenziale") if !$inst_path;
+    return $refuse->("istanza '$owner_name' priva di data_dir: rifiuto")
+        if !defined $inst_path->{data_dir} || $inst_path->{data_dir} eq '';
+    (my $dd = $inst_path->{data_dir}) =~ s{/+\z}{};
+    return $refuse->("data_dir dell'istanza non assoluta: rifiuto")
+        if $dd !~ m{\A/};
+    # La data_dir registrata deve essere ESATTAMENTE il percorso richiesto:
+    # non si cancellano sottodirectory arbitrarie "in nome di" un'istanza.
+    return $refuse->("$clean non e' la data_dir registrata di '$owner_name' "
+                   . "($dd)") if $clean ne $dd;
+
+    # ---- 7. nessun'altra istanza puo' rivendicare questo percorso -----
+    my $conflict = eval {
+        my $st = PVE::RedisManager::Store::get_store();
+        my $insts = $st->data->{instances} // {};
+        for my $nm (sort keys %$insts) {
+            next if $nm eq $owner_name;
+            my $other = $insts->{$nm} or next;
+            for my $k (qw(data_dir log_dir run_dir conf_dir)) {
+                my $op = $other->{$k};
+                next if !defined $op || $op eq '';
+                (my $opn = $op) =~ s{/+\z}{};
+                next if $opn eq '';
+                # sovrapposizione in entrambe le direzioni
+                return $nm
+                    if $clean eq $opn
+                    || index($clean, "$opn/") == 0
+                    || index($opn, "$clean/") == 0;
+            }
+        }
+        return undef;
+    };
+    return $refuse->("percorso condiviso o ambiguo con l'istanza '$conflict'")
+        if defined $conflict && $conflict ne '';
+
+    # ---- 8. rimozione, con verifica dell'esito -----------------------
+    my $err;
+    File::Path::remove_tree($clean, { error => \$err });
+    if ($err && @$err) {
+        my $first = $err->[0];
+        my $msg = ref $first eq 'HASH'
+            ? ($first->{error} // 'errore sconosciuto') : "$first";
+        warn "remove_tree incompleto su $clean: $msg\n";
+        return 0;
+    }
+    if (-e $clean) {
+        warn "remove_tree: $clean esiste ancora dopo la rimozione\n";
+        return 0;
+    }
+    return 1;
+}
+
 sub _write_text_040 {
-    my ($path, $text) = @_;
+    my ($path, $text, $group) = @_;
     open(my $fh, '>', $path) or die "impossibile scrivere $path: $!\n";
     print $fh $text;
     close($fh);
+
+    # INVARIANTE dei file di configurazione (conf e ACL):
+    #   root:<gruppo istanza> 0640
+    # Redis gira come rds-<istanza>: con il gruppo a root non poteva leggere
+    # /etc/pve-redis/<istanza>/redis.conf e il servizio moriva con
+    #   Fatal error, can't open config file ...: Permission denied
+    # Il chmod da solo non basta, serve impostare anche il GRUPPO.
+    _fix_conf_ownership($path, $group);
     chmod(0640, $path);
     _grant_wwwdata_read($path);
     return 1;
+}
+
+# Riporta un file di configurazione all'invariante root:<gruppo istanza>.
+# Usato da ogni percorso che riscrive redis.conf/users.acl, perche' una
+# scrittura che non preserva il gruppo rompe il servizio al riavvio.
+sub _fix_conf_ownership {
+    my ($path, $group) = @_;
+    return 0 if !defined $path || !-e $path;
+    my $gid = -1;
+    if (defined $group && $group ne '') {
+        my $g = getgrnam($group);
+        $gid = $g if defined $g;
+    }
+    return 0 if !defined $gid || $gid < 0;
+    return chown(0, $gid, $path) ? 1 : 0;
 }
 
 # Consente la LETTURA dei file di configurazione al gruppo del processo che
@@ -1158,6 +1448,10 @@ sub ensure_instance_auth {
     # 3. configurazione su disco coerente.
     $conf->set('requirepass', $new_pw);
     $conf->save($inst->{conf_path});
+    # RedisConf::save() scrive il file ma non tocca il gruppo: senza questo
+    # il conf tornerebbe root:root e il servizio (rds-<istanza>) non
+    # riuscirebbe piu' a leggerlo al riavvio successivo.
+    _fix_conf_ownership($inst->{conf_path}, $inst->{system_user});
     chmod(0640, $inst->{conf_path});
     _grant_wwwdata_read($inst->{conf_path});
 
@@ -1374,15 +1668,40 @@ sub create_instance {
     my $admin_pw = PVE::RedisManager::Acl::gen_password();
 
     if (!user_exists($user)) {
+        # Il comment non puo' contenere spazi: Exec::untaint_arg accetta solo
+        # un set ristretto di caratteri e exec() viene chiamato con una lista
+        # di argomenti (mai attraverso una shell). Un comment con spazi faceva
+        # fallire useradd con "argomento non valido per l'esecuzione di un
+        # comando", bloccando ogni creazione di istanza (incluso il restore
+        # verso un'istanza nuova, che crea l'utente di sistema).
+        my $comment = "PVE-Redis-instance-$name";
         my ($rc, $o, $e) = _capture('useradd', '--system', '--no-create-home',
             '--home-dir', $paths->{data_dir}, '--shell', '/usr/sbin/nologin',
-            '--comment', "PVE Redis instance $name", $user);
+            '--comment', $comment, $user);
         _err("useradd fallito: $e") if $rc != 0;
     }
 
     for my $d ($paths->{data_dir}, $paths->{log_dir}, $paths->{run_dir},
                $paths->{conf_dir}) {
-        File::Path::make_path($d, { mode => 0750 }) if !-d $d;
+        # L'errore NON va ignorato: senza la data_dir Redis non parte
+        # ("FATAL CONFIG FILE ERROR ... dir ... No such file or directory").
+        if (!-d $d) {
+            File::Path::make_path($d, { mode => 0750, error => \my $mkerr });
+            if ($mkerr && @$mkerr) {
+                _err("impossibile creare $d: $mkerr->[0]{error} "
+                    . "(la creazione di istanze richiede privilegi root)");
+            }
+        }
+        # ATTENZIONE: il chown qui sotto fallisce sempre quando il processo
+        # gira come www-data (i worker di pveproxy): cambiare il proprietario
+        # di una directory a un altro utente richiede root. Gli errori restano
+        # volutamente silenziosi perche' questa funzione e' usata anche in
+        # contesti non privilegiati, ma l'effetto e' che le directory restano
+        # di www-data e l'utente rds-<istanza> non puo' leggerle, quindi il
+        # servizio Redis non parte.
+        # La creazione di nuove istanze richiede quindi un esecutore
+        # privilegiato: non e' risolvibile modificando i permessi delle
+        # directory di sistema, che devono restare root:root 0755.
         eval { chown(-1, scalar(getgrnam($user) // -1), $d) };
         eval { chown(scalar(getpwnam($user) // -1), -1, $d) };
     }
@@ -1398,10 +1717,13 @@ sub create_instance {
     });
     $conf_text .= "requirepass $admin_pw\n";
 
-    _write_text_040($paths->{conf_path}, $conf_text);
+    # Gruppo dell'istanza: i file restano root:<gruppo> 0640 cosi' il
+    # servizio (rds-<istanza>) puo' leggerli. Senza il gruppo Redis non
+    # riesce ad aprire redis.conf e non parte.
+    _write_text_040($paths->{conf_path}, $conf_text, $user);
     _write_text_040($paths->{acl_path},
         'user default on #' . PVE::RedisManager::Acl::acl_hash($admin_pw)
-        . ' ~* &* +' . '@all' . "\n");
+        . ' ~* &* +' . '@all' . "\n", $user);
 
     my $res = _validate_resources($spec->{resources});
     write_unit($name, $paths->{unit_path}, $binary, $paths->{conf_path},
@@ -1478,23 +1800,47 @@ sub _delete_locked {
         _capture('userdel', $inst->{system_user});
     }
 
+    my @remove_failures;
     if (!$keep_data) {
+        # L'autorizzazione alla rimozione deriva dal nome dell'istanza che si
+        # sta eliminando (parametro esplicito), non da variabili d'ambiente:
+        # _safe_remove_tree confronta il percorso con la data_dir registrata
+        # nello Store per QUELLA istanza e rifiuta tutto il resto.
         my %roots = (
             data_dir => PVE::RedisManager::Paths::sys_data_dir(),
             log_dir  => PVE::RedisManager::Paths::sys_log_dir(),
             run_dir  => PVE::RedisManager::Paths::sys_run_dir(),
             conf_dir => PVE::RedisManager::Paths::sys_conf_dir(),
         );
-        for my $key (keys %roots) {
+        for my $key (sort keys %roots) {
             my $p = $inst->{$key};
             next if !defined $p || $p eq '';
             my $expected = "$roots{$key}/$name";
-            if ($p eq $expected) {
-                File::Path::remove_tree($p, { error => \my $err });
-            } else {
+            # I valori vengono dal JSON dello store e sono contaminati: la
+            # cattura decontamina (necessario sotto -T) e nel contempo
+            # impone la forma assoluta senza "..".
+            my ($safe_p) = "$p" =~ m{\A(/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)\z};
+            if (!defined $safe_p || $p ne $expected || $safe_p ne $expected) {
+                # Percorso personalizzato: NON si cancella nulla fuori dagli
+                # alberi gestiti. Si registra e si prosegue con gli altri.
                 $store->log_event('warning',
                     "istanza '$name': directory $key personalizzata ($p) NON rimossa")
                     if $store->can('log_event');
+                next;
+            }
+            # Solo data_dir e' autorizzabile: log/run/conf hanno la stessa
+            # struttura ma _safe_remove_tree verifica l'appartenenza contro
+            # la data_dir registrata, quindi vanno gestite separatamente.
+            if ($key eq 'data_dir') {
+                push @remove_failures, "$key: $safe_p"
+                    if !_safe_remove_tree($safe_p, $name);
+            }
+            else {
+                # Per log/run/conf si rimuove solo se il percorso e' quello
+                # canonico dell'istanza e non e' condiviso: si usa lo stesso
+                # controllo fail-closed passando un'autorizzazione dedicata.
+                push @remove_failures, "$key: $safe_p"
+                    if !_safe_remove_aux_tree($safe_p, $name, $key);
             }
         }
     }
@@ -1506,7 +1852,27 @@ sub _delete_locked {
         if $store->can('log_event');
 
     sync_tmpfiles($store, $store->{data}{instances});
-    return 1;
+
+    # L'istanza e' rimossa dallo Store in ogni caso (e' questa l'operazione
+    # richiesta). Un fallimento nella pulizia su disco NON deve lasciare lo
+    # Store incoerente, ma deve essere VISIBILE e non dichiarato come esito
+    # positivo: si riporta l'elenco dei percorsi non rimossi.
+    for my $f (@remove_failures) {
+        $store->log_event('error',
+            "istanza '$name': rimozione incompleta ($f)")
+            if $store->can('log_event');
+    }
+
+    # La rotta dichiara returns => object: uno scalare (1) fa fallire il
+    # formatter di pvesh con "Can't use string ("1") as a HASH ref",
+    # facendo sembrare fallita un'eliminazione gia' completata.
+    return {
+        name      => $name,
+        deleted   => JSON::PP::true,
+        keep_data => $keep_data ? JSON::PP::true : JSON::PP::false,
+        removed   => JSON::PP::true,
+        cleanup_failures => \@remove_failures,
+    };
 }
 
 # ---------------------------------------------------------------------------
@@ -1596,6 +1962,11 @@ sub update_instance {
         $conf->set('bind', $bind_line);
         $conf->set('port', "$inst->{port}") if exists $patch->{port};
         $conf->save($inst->{conf_path});
+        # RedisConf::save() non preserva il gruppo: senza questo il conf
+        # tornerebbe root:root e il servizio non ripartirebbe.
+        _fix_conf_ownership($inst->{conf_path}, $inst->{system_user});
+        chmod(0640, $inst->{conf_path});
+        _grant_wwwdata_read($inst->{conf_path});
     }
     if ($requires_rewrite || $binary_changed) {
         my $paths = instance_paths($name);
@@ -1670,6 +2041,10 @@ sub clone_instance {
         $conf->set('unixsocket', "$inst->{run_dir}/redis.sock");
     }
     $conf->save($inst->{conf_path});
+    # Invariante root:<gruppo istanza> 0640 anche sul clone.
+    _fix_conf_ownership($inst->{conf_path}, $inst->{system_user});
+    chmod(0640, $inst->{conf_path});
+    _grant_wwwdata_read($inst->{conf_path});
     $inst->{default_password_hash} =
         PVE::RedisManager::Acl::acl_hash($clone_pw);
 

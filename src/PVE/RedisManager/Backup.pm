@@ -1336,11 +1336,14 @@ sub _restore_to_new {
                         $new_conf->delete($n) if !defined $v;
                     }
                     $new_conf->save($inst->{conf_path});
-                    eval {
-                        my $gid = (getgrnam($inst->{system_user} // ''))[2];
-                        chown(0, $gid, $inst->{conf_path}) if defined $gid;
-                        chmod(0640, $inst->{conf_path});
-                    };
+                    # Il conf ripristinato deve rispettare l'invariante
+                    # root:<gruppo istanza> 0640. Uso l'helper condiviso:
+                    # il vecchio "(getgrnam(...))[2]" in contesto lista e'
+                    # fragile e lasciava il gruppo invariato se l'utente
+                    # non esisteva ancora.
+                    PVE::RedisManager::Instances::_fix_conf_ownership(
+                        $inst->{conf_path}, $inst->{system_user});
+                    chmod(0640, $inst->{conf_path});
                 }
 
                 # 2. utenti ACL del backup (escluso default)
@@ -1348,7 +1351,11 @@ sub _restore_to_new {
                 if (-f $acl_bak) {
                     $inst->{acl_users} =
                         parse_acl_users(_slurp($acl_bak) // '');
-                    PVE::RedisManager::Acl::write_acl_file($target);
+                    # write_acl_file richiede ($store, $name): la chiamata
+                    # precedente passava solo $target, che finiva nella
+                    # posizione di $store facendo fallire il restore con
+                    # "Can't use string (...) as a HASH ref".
+                    PVE::RedisManager::Acl::write_acl_file($st, $target);
                 }
 
                 # 3. dati del backup
