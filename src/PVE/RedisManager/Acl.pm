@@ -54,6 +54,30 @@ sub render_user_line {
     my ($u, $major) = @_;
     $major = 8 if !defined $major;
 
+    # DIFESA IN PROFONDITA' CONTRO L'INIEZIONE DI RIGHE ACL
+    # ----------------------------------------------------
+    # Ogni valore finisce in una riga di users.acl separata da spazi. Un
+    # valore che contiene un a capo crea una riga NUOVA, quindi una direttiva
+    # ACL arbitraria non voluta:
+    #   name => "u2\nuser evil on nopass ~* +@all"   =>  utente 'evil' senza
+    #                                                    password e con pieno
+    #                                                    accesso
+    #   channels => ['* +@all ~*']                   =>  +@all iniettato
+    # Il percorso e' input utente (PUT /instances/{name}/acl/users/{username}
+    # e il campo channels/commands/keys). La validazione a monte in
+    # upsert_user non copriva gli a capo ne' i campi channels/keys.
+    my $check = sub {
+        my ($what, $v, $re, $human) = @_;
+        return if !defined $v;
+        return if "$v" =~ $re;
+        (my $shown = "$v") =~ s/([^\x20-\x7e])/sprintf("\\x%02x",ord($1))/ge;
+        die "$what non valido ($human): [$shown]\n";
+    };
+
+    # Nome utente: identificativo semplice, mai spazi (delimitano i campi).
+    $check->('nome utente', $u->{name}, qr/\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z/,
+             'ammessi lettere, cifre, _ . -');
+
     my @parts = ('user', $u->{name}, 'reset');
 
     push @parts, ($u->{on} // 1) ? 'on' : 'off';
@@ -70,14 +94,28 @@ sub render_user_line {
     }
 
     for my $k (@{ $u->{keys} // [] }) {
-        push @parts, "~$k" if defined $k && $k ne '';
+        next if !defined $k || $k eq '';
+        # I pattern di chiave ammettono '~' (gestito sotto) e glob Redis
+        # (* ? [ ]), ma MAI spazi o a capo: sono i separatori dei campi.
+        $check->('pattern di chiave', $k, qr/\A[^\s]+\z/, 'niente spazi');
+        push @parts, "~$k";
     }
     for my $c (@{ $u->{channels} // [] }) {
-        push @parts, "&$c" if defined $c && $c ne '';
+        next if !defined $c || $c eq '';
+        # Stessa regola: uno spazio in un canale permetterebbe di aggiungere
+        # token arbitrari alla riga ACL (es. '+@all').
+        $check->('pattern di canale', $c, qr/\A[^\s]+\z/, 'niente spazi');
+        push @parts, "&$c";
     }
 
     my $cmds = $u->{commands};
     $cmds = '+@all' if !defined $cmds || $cmds eq '';
+    # I comandi sono gia' token separati da spazio; si rifiutano a capo e
+    # caratteri di controllo (uno spazio qui e' legittimo: e' il separatore).
+    if ("$cmds" =~ /[\r\n]/ || "$cmds" =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/) {
+        die "elenco comandi ACL non valido: contiene un a capo o un "
+          . "carattere di controllo\n";
+    }
     # ATTENZIONE: split ' ' e non split /\s+/ sull'argomento. In Perl il
     # primo argomento di split e' un PATTERN: "+@read" verrebbe interpretato
     # come regex ("+@" = quantificatore + letterale), perdendo i comandi.
@@ -87,13 +125,23 @@ sub render_user_line {
         my $grp = '(';
         my @g;
         for my $k (@{ $sel->{keys} // [] }) {
-            push @g, "~$k" if defined $k && $k ne '';
+            next if !defined $k || $k eq '';
+            $check->('pattern di chiave (selettore)', $k, qr/\A[^\s]+\z/,
+                     'niente spazi');
+            push @g, "~$k";
         }
         for my $c (@{ $sel->{channels} // [] }) {
-            push @g, "&$c" if defined $c && $c ne '';
+            next if !defined $c || $c eq '';
+            $check->('pattern di canale (selettore)', $c, qr/\A[^\s]+\z/,
+                     'niente spazi');
+            push @g, "&$c";
         }
         my $sc = $sel->{commands};
         $sc = '+@all' if !defined $sc || $sc eq '';
+        if ("$sc" =~ /[\r\n]/ || "$sc" =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/) {
+            die "elenco comandi di un selettore ACL non valido: contiene un "
+              . "a capo o un carattere di controllo\n";
+        }
         push @g, grep { $_ ne '' } split(' ', $sc);
         $grp .= join('', @g) . ')';
         push @parts, $grp;
@@ -173,8 +221,12 @@ sub upsert_user {
         die "l'utente 'default' non e' modificabile: usare la rotazione "
           . "requirepass (Configurazione)\n";
     }
-    if ($username eq '' || $username =~ /[ \t]/) {
-        die "nome utente ACL non valido\n";
+    # La regex copre anche gli a capo: la versione precedente controllava
+    # solo ' ' e '\t', quindi un nome come "u2\nuser evil on nopass ~* +@all"
+    # passava la validazione e finiva in una riga ACL separata.
+    if ($username !~ /\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z/) {
+        die "nome utente ACL non valido: ammessi lettere, cifre, '_', '.' "
+          . "e '-', da 1 a 64 caratteri, senza spazi ne' a capo\n";
     }
 
     my $inst = $store->{data}{instances}{$name}
