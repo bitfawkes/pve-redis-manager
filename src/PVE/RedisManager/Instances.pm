@@ -1011,14 +1011,23 @@ sub control {
 
 sub wait_ready {
     my ($store, $inst, $timeout) = @_;
-    $timeout = 15 if !defined $timeout;
+    # 45s: systemctl start su un'istanza nuova puo' richiedere ~20s (avvio
+    # del processo + notifica systemd), e con 15s il controllo scadeva prima
+    # che Redis fosse interrogabile, facendo fallire creazioni perfettamente
+    # valide. Il rollback ora e' reale, quindi un timeout troppo corto
+    # distruggeva un'istanza che stava per partire.
+    $timeout = 45 if !defined $timeout;
     my $deadline = Time::HiRes::time() + $timeout;
     my $name = $inst->{name};
     while (Time::HiRes::time() < $deadline) {
         my $s = eval { status($store, $name) };
         if ($s && $s->{active} eq 'active') {
             my $info = eval { live_info($store, $name) };
-            return 1 if $info && defined $info->{uptime};
+            # Il campo si chiama uptime_seconds (vedi live_info, che mappa
+            # uptime_in_seconds di Redis). Cercare $info->{uptime} non
+            # trovava MAI nulla: wait_ready restituiva sempre 0 e la
+            # creazione veniva considerata fallita anche con Redis attivo.
+            return 1 if $info && defined $info->{uptime_seconds};
         }
         select(undef, undef, undef, 0.5);
     }
@@ -1616,6 +1625,61 @@ sub create_instance {
     $opts //= {};
     _guard_mutation('create_instance');
 
+    # Creazione ATOMICA. Il corpo reale e' _create_instance_impl; qui si
+    # intercetta qualunque errore e si annulla tutto quello che la creazione
+    # ha gia' materializzato.
+    #
+    # Difetto riprodotto: con un binario che non parte, control(start)
+    # falliva e la funzione usciva in errore lasciando sul sistema quattro
+    # directory (/var/lib, /var/log, /run, /etc per l'istanza), un utente di
+    # sistema rds-<nome>, una unit systemd e una voce nello Store. L'utente
+    # riceveva un 400 ma i residui restavano e bloccavano i tentativi
+    # successivi (nome gia' esistente, porta occupata).
+    my $name = defined $spec->{name} ? $spec->{name} : '';
+    $name =~ s/^\s+//;
+    $name =~ s/\s+$//;
+    $name = lc $name;
+
+    my $inst = eval { _create_instance_impl($store, $spec, $opts) };
+    if (my $err = $@) {
+        _rollback_failed_create($store, $name) if $name ne '';
+        die $err;
+    }
+    return $inst;
+}
+
+# Annulla una creazione non riuscita. E' volutamente "best effort": qualunque
+# problema della pulizia viene registrato ma non nasconde l'errore originale,
+# che e' la causa vera e quella che l'utente deve vedere.
+sub _rollback_failed_create {
+    my ($store, $name) = @_;
+    return 0 if !defined $name || $name eq '';
+
+    my $ok = eval { _delete_locked($store, $name, 0); 1 };
+    if (!$ok) {
+        my $e = $@ // 'errore sconosciuto';
+        $e =~ s/\s+$//;
+        warn "rollback della creazione '$name' incompleto: $e\n";
+        eval {
+            $store->log_event('error',
+                "creazione '$name' non riuscita; rollback incompleto: $e")
+                if $store->can('log_event');
+        };
+        return 0;
+    }
+    eval {
+        $store->log_event('warning',
+            "creazione '$name' non riuscita: istanza annullata, nessun residuo")
+            if $store->can('log_event');
+    };
+    return 1;
+}
+
+sub _create_instance_impl {
+    my ($store, $spec, $opts) = @_;
+    $opts //= {};
+    _guard_mutation('create_instance');
+
     my $start  = exists $opts->{start}  ? $opts->{start}  : 1;
     my $enable = exists $opts->{enable} ? $opts->{enable} : 1;
     my $profile = $opts->{apply_profile} // $spec->{apply_profile};
@@ -1768,9 +1832,51 @@ sub create_instance {
     control($store, $name, 'enable') if $enable;
     if ($start) {
         control($store, $name, 'start');
-        wait_ready($store, $inst);
+        # wait_ready restituisce 0 se Redis non diventa pronto entro il
+        # timeout. Il valore NON va ignorato: prima la creazione proseguiva
+        # e l'istanza restava registrata come valida pur essendo morta,
+        # lasciando utente di sistema, directory, unit e voce nello Store
+        # senza che l'utente sapesse nulla.
+        # Il rollback vero e' in _rollback_failed_create, invocato dal
+        # wrapper create_instance su qualunque errore: qui basta sollevare
+        # l'errore con una causa leggibile.
+        if (!wait_ready($store, $inst)) {
+            my $why = _start_failure_reason($store, $name);
+            _err("l'istanza '$name' non e' partita: $why "
+               . '(creazione annullata, nessun residuo lasciato)');
+        }
     }
     return $inst;
+}
+
+# Motivo leggibile del mancato avvio: prima riga di errore del journal del
+# servizio, con fallback sullo stato systemd. Serve a dare all'utente una
+# causa invece del solo "non e' partita".
+sub _start_failure_reason {
+    my ($store, $name) = @_;
+    my $unit = unit_name($name);
+
+    my $sc = _which('journalctl');
+    if (defined $sc) {
+        my ($rc, $out) = _capture($sc, '-u', $unit, '-n', '20',
+                                  '--no-pager', '-o', 'cat');
+        if ($rc == 0 && defined $out && $out ne '') {
+            # L'ultima riga utile e' di solito la piu' informativa.
+            my @lines = grep { /\S/ } split(/\n/, $out);
+            if (@lines) {
+                my $l = $lines[-1];
+                $l =~ s/^\s+|\s+$//g;
+                $l = substr($l, 0, 300) if length($l) > 300;
+                return $l if $l ne '';
+            }
+        }
+    }
+
+    my $st = eval { status($store, $name) };
+    if ($st && defined $st->{active}) {
+        return "stato servizio '$st->{active}'";
+    }
+    return 'motivo non disponibile';
 }
 
 # Eliminazione. Protezione: si rimuovono SOLO le directory canoniche

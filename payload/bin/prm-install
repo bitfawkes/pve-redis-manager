@@ -150,6 +150,37 @@ sub integrity_current {
         "$PVE_MANAGER_DIR/js/pve-redis.js");
     return 0 if !same_file("$PRM_HOME/share/API2/Redis.pm",
         "$PVE_PERL_DIR/API2/Redis.pm");
+
+    # I moduli PVE::RedisManager::* devono corrispondere uno per uno.
+    # Prima non erano controllati: modifiche a Instances.pm, Store.pm, Acl.pm
+    # e agli altri moduli venivano considerate "gia' correnti" e MAI copiate
+    # in @INC. L'effetto era che il codice in esecuzione restava quello
+    # vecchio anche dopo un'installazione andata a buon fine, e ogni verifica
+    # funzionale misurava la versione precedente.
+    my $mod_src = "$REPO_ROOT/src/PVE/RedisManager";
+    my $mod_dst = "$PVE_PERL_DIR/RedisManager";
+    return 0 if !-d $mod_src || !-d $mod_dst;
+    my @mods;
+    my $walk;
+    $walk = sub {
+        my ($dir, $rel) = @_;
+        opendir(my $dh, $dir) or return;
+        my @e = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+        closedir($dh);
+        for my $e (@e) {
+            my $s = "$dir/$e";
+            my $r = $rel ne '' ? "$rel/$e" : $e;
+            if (-d $s) { $walk->($s, $r); next; }
+            push @mods, $r if $e =~ /\.pm$/;
+        }
+    };
+    $walk->($mod_src, '');
+    return 0 if !@mods;
+    for my $r (sort @mods) {
+        return 0 if !-f "$mod_dst/$r";
+        return 0 if !same_file("$mod_src/$r", "$mod_dst/$r");
+    }
+
     my $ver = (slurp("$PRM_HOME/VERSION") // '');
     $ver =~ s/\s+$//;
     my $tpl = slurp("$PVE_MANAGER_DIR/index.html.tpl") // '';
