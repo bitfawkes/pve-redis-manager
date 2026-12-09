@@ -151,7 +151,28 @@ sub _run {
         close($w_out);
         close($w_err);
         if (defined $input) {
-            open(STDIN, '<', \$input) or POSIX::_exit(127);
+            # open(STDIN, '<', \$scalar) dopo fork() fallisce con
+            # "Bad file descriptor": il figlio non eredita lo scalare in
+            # memoria in modo utilizzabile. Serve un file reale. Senza
+            # questo, OGNI comando che chiede input su stdin (per esempio
+            # redis-check-aof --fix, che chiede "Continue? [y/N]") moriva
+            # con rc=127 e output vuoto, quindi la riparazione AOF non
+            # poteva mai funzionare.
+            my $rc_tmp = eval {
+                require File::Temp;
+                my ($fh, $path) = File::Temp::tempfile(
+                    'prm-stdin-XXXXXX', TMPDIR => 1, UNLINK => 1);
+                binmode($fh);
+                print {$fh} $input;
+                close($fh);
+                open(STDIN, '<', $path) or POSIX::_exit(127);
+                1;
+            };
+            if (!$rc_tmp) {
+                # Fallback: senza input il comando prosegue in sola lettura
+                # invece di bloccare il manager.
+                open(STDIN, '<', '/dev/null') or POSIX::_exit(127);
+            }
         }
         else {
             open(STDIN, '<', '/dev/null') or POSIX::_exit(127);
@@ -423,6 +444,17 @@ sub list_backups {
 
 sub get_backup {
     my ($inst_name, $bid) = @_;
+
+    # pveproxy gira con -T: $bid arriva dal parametro HTTP ed e' contaminato.
+    # Il confronto con la regex non decontamina, quindi senza questa cattura
+    # qualunque operazione che poi apre file (copy() in _copy_tree, open() su
+    # meta.json) fallisce con "Insecure dependency in open". La riparazione
+    # AOF non poteva quindi mai funzionare dal processo reale.
+    ($bid) = "$bid" =~ /\A([A-Za-z0-9_.-]+)\z/
+        or _err("identificativo backup non valido");
+    ($inst_name) = "$inst_name" =~ /\A([A-Za-z0-9_.-]+)\z/
+        or _err("nome istanza non valido");
+
     my $bd = _instance_backup_dir($inst_name, $bid);
     _err("backup '$bid' non trovato per '$inst_name'") if !-d $bd;
     my $meta_path = "$bd/meta.json";
@@ -620,10 +652,24 @@ sub repair_backup {
 sub _copy_tree {
     my ($src, $dst) = @_;
     return 0 if !-d $src;
-    make_path($dst, { mode => 0750, error => \my $mkerr }) if !-d $dst;
+    # 2770 (setgid + gruppo scrivibile): i worker pveproxy girano come
+    # www-data e devono poter modificare l'albero (repair, restore). Con
+    # 0750 la directory era leggibile ma NON scrivibile dal gruppo, quindi
+    # ogni operazione mutativa falliva con "Permission denied" su rename.
+    #
+    # ATTENZIONE: make_path applica la umask del processo al mode richiesto
+    # (umask 022 su 02770 produce 0750), quindi il chmod esplicito non e'
+    # opzionale: senza di esso il permesso richiesto non viene applicato.
+    if (!-d $dst) {
+        make_path($dst, { mode => 02770, error => \my $mkerr });
+        chmod(02770, $dst) if -d $dst;
+    }
     for my $e (_dir_entries($src)) {
-        my $s = "$src/$e";
-        my $d = "$dst/$e";
+        # Sotto -T i percorsi devono essere decontaminati prima di copy():
+        # la cattura della regex produce una copia sicura.
+        my ($safe_e) = "$e" =~ /\A([A-Za-z0-9_.-]+)\z/ or next;
+        my $s = "$src/$safe_e";
+        my $d = "$dst/$safe_e";
         if (-l $s) {
             my $target = readlink($s);
             unlink($d);
@@ -663,7 +709,9 @@ sub create_backup {
 
             my $bid = 'b' . seq();
             my $bd  = _instance_backup_dir($name, $bid);
-            make_path($bd, { mode => 0750, error => \my $mkerr });
+            make_path($bd, { mode => 02770, error => \my $mkerr });
+            # make_path applica la umask: serve il chmod esplicito.
+            chmod(02770, $bd) if -d $bd;
             _err("impossibile creare $bd") if $mkerr && @$mkerr;
 
             my (%files, %triggers);
@@ -742,7 +790,7 @@ sub create_backup {
             };
             _write_json_file("$bd/meta.json", $meta)
                 or _err("impossibile scrivere $bd/meta.json");
-            chmod(0750, $bd);
+            chmod(02770, $bd);
 
             # ---- verifica immediata di integrita'
             my $ver = verify_backup($name, $bid);
@@ -1163,7 +1211,8 @@ sub _restore_in_place {
 
             my $stamp = strftime('%Y%m%d-%H%M%S', localtime());
             my $aside = "$data_dir.restore-bak-$stamp";
-            make_path($aside, { mode => 0750, error => \my $mkerr });
+            make_path($aside, { mode => 02770, error => \my $mkerr });
+            chmod(02770, $aside) if -d $aside;
             _err("impossibile creare $aside") if $mkerr && @$mkerr;
 
             my $ok = eval {
