@@ -450,10 +450,29 @@ sub get_backup {
     # qualunque operazione che poi apre file (copy() in _copy_tree, open() su
     # meta.json) fallisce con "Insecure dependency in open". La riparazione
     # AOF non poteva quindi mai funzionare dal processo reale.
-    ($bid) = "$bid" =~ /\A([A-Za-z0-9_.-]+)\z/
+    #
+    # La forma richiesta e' quella VERA di un id di backup
+    # (b<YYYYMMDD>-<HHMMSS>-<6 hex>, vedi seq()). Accettare [A-Za-z0-9_.-]+
+    # lasciava passare "." e "..": _instance_backup_dir costruisce
+    # "$backup_dir/$inst/$bid", quindi con bid=".." il percorso diventava
+    # ".../backups/<istanza>/.." cioe' la directory di TUTTI i backup, con
+    # accesso a meta.json e ai file di altre istanze (verificato).
+    ($bid) = "$bid" =~ /\A([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\z/
         or _err("identificativo backup non valido");
-    ($inst_name) = "$inst_name" =~ /\A([A-Za-z0-9_.-]+)\z/
+    # Un componente "." o ".." (anche annidato) non e' mai un id valido:
+    # si esclude confrontando i SEGMENTI, non con un match su '..' che
+    # rifiuterebbe anche nomi legittimi come "a..b".
+    for my $seg (split(m{/}, $bid)) {
+        _err("identificativo backup non valido")
+            if $seg eq '' || $seg eq '.' || $seg eq '..';
+    }
+    # Stessa regola per il nome istanza (che compone il percorso).
+    ($inst_name) = "$inst_name" =~ /\A([A-Za-z0-9][A-Za-z0-9_.-]{0,62})\z/
         or _err("nome istanza non valido");
+    for my $seg (split(m{/}, $inst_name)) {
+        _err("nome istanza non valido")
+            if $seg eq '' || $seg eq '.' || $seg eq '..';
+    }
 
     my $bd = _instance_backup_dir($inst_name, $bid);
     _err("backup '$bid' non trovato per '$inst_name'") if !-d $bd;
